@@ -137,7 +137,8 @@ function renderLogin() {
       <div class="err" id="lerr"></div>
       <button class="btn primary block" type="submit">เข้าสู่ระบบ</button>
     </form>
-    <p class="small muted" style="margin-top:14px">ชื่อผู้ใช้ = รหัสพนักงาน · รหัสผ่านเริ่มต้น: Area Coach = รหัสพนักงาน, Store Manager = Welcome1 · ลืมรหัสติดต่อแอดมิน</p>
+    <p class="small muted" style="margin-top:14px">ชื่อผู้ใช้ = รหัสพนักงาน · รหัสผ่านเริ่มต้น: Area Coach = รหัสพนักงาน, Store Manager = Welcome1</p>
+    <p class="small muted" style="margin-top:4px"><b>ลืมรหัสผ่าน?</b> แจ้งแอดมินให้กด "รีเซ็ตรหัส" แล้วเข้าด้วยรหัสเริ่มต้นด้านบน ระบบจะให้ตั้งรหัสใหม่ทันที</p>
   </div>`;
   document.getElementById('lf').onsubmit = doLogin;
 }
@@ -171,6 +172,7 @@ const val = id => document.getElementById(id).value;
 // ---------------------------------------------------------------- data
 async function loadData() {
   const d = await rpc('get_data', { p_token: S.token });
+  if (S.form && d.form_version !== S.form.version) S.form = await rpc('get_form', { p_token: S.token });
   S.user = d.user;
   S.data = { stores: d.stores || [], staff: d.staff || [], evaluations: d.evaluations || [], training: d.training || [] };
   buildIndex();
@@ -193,7 +195,7 @@ function subscribeRealtime() {
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'change_feed' }, () => {
       clearTimeout(reloadTimer);
       reloadTimer = setTimeout(async () => {
-        try { await loadData(); if (!/^#\/(eval\/|pw|admin\/(import|users|cert))/.test(location.hash)) route(true); } catch (_) {}
+        try { await loadData(); if (!/^#\/(eval\/|pw|admin\/(import|users|cert|form))/.test(location.hash)) route(true); } catch (_) {}
       }, 1200);
     })
     .subscribe(st => document.getElementById('liveDot').classList.toggle('on', st === 'SUBSCRIBED'));
@@ -417,13 +419,23 @@ function renderEmployee(id) {
 }
 
 // ---------------------------------------------------------------- Evaluation form
+const itemSigs = stNo => Object.fromEntries(itemsOf(stNo).map(i => [i.code, `${i.text}|${i.critical}|${i.na_allowed}`]));
+// แบบฟอร์มถูกแก้หลังเริ่มกรอก → เก็บคำตอบเฉพาะข้อที่ไม่เปลี่ยน คืนจำนวนข้อที่ต้องตอบใหม่
+function syncDraft(d, stNo) {
+  if (d.ver === S.form.version) return 0;
+  const now = itemSigs(stNo); let dropped = 0;
+  for (const c of Object.keys(d.answers)) if (d.sig[c] !== now[c]) { delete d.answers[c]; dropped++; }
+  d.ver = S.form.version; d.sig = now;
+  return dropped;
+}
 function renderEvalForm(id, stNo, round) {
   const emp = empById(id), station = stations().find(s => s.station_no === stNo);
   if (!emp || !station || ![1, 2].includes(round)) { location.hash = '#/'; return; }
   if (!canEval(emp, round)) { $app.innerHTML = `<div class="card center">คุณไม่มีสิทธิ์ประเมินรอบนี้ <a href="#/emp/${encodeURIComponent(id)}">กลับ</a></div>`; return; }
   const key = `${id}|${stNo}|${round}`;
-  const ans = S.draft[key] ||= { answers: {}, note: '' };
-  const items = itemsOf(stNo), meta = stationMeta(stNo);
+  const ans = S.draft[key] ||= { answers: {}, note: '', ver: S.form.version, sig: itemSigs(stNo) };
+  const dropped = syncDraft(ans, stNo);
+  const items = itemsOf(stNo), meta = stationMeta(stNo), formVer = S.form.version;
   const prev = empStatus(id).latest[round][stNo];
 
   const itemHtml = it => {
@@ -434,7 +446,7 @@ function renderEvalForm(id, stNo, round) {
       <div class="ans">
         <button type="button" class="seg y ${a === 'Y' ? 'on' : ''}" data-v="Y">Yes</button>
         <button type="button" class="seg n ${a === 'N' ? 'on' : ''}" data-v="N">No</button>
-        ${it.na_allowed ? `<button type="button" class="seg na ${a === 'NA' ? 'on' : ''}" data-v="NA" title="ไม่เกี่ยวกับเพศของพนักงาน (นับเป็นผ่าน)">N/A</button>` : ''}
+        ${it.na_allowed ? `<button type="button" class="seg na ${a === 'NA' ? 'on' : ''}" data-v="NA" title="ไม่เกี่ยวข้องกับพนักงานคนนี้ (นับเป็นผ่าน)">N/A</button>` : ''}
       </div></div>`;
   };
 
@@ -452,6 +464,7 @@ function renderEvalForm(id, stNo, round) {
     </div>
     ${prev ? `<div class="notice" style="margin-top:10px">ครั้งก่อน (${fmtDT(prev.created_at)}): ${prev.passed ? 'ผ่าน' : 'ไม่ผ่าน'} ${prev.score}/${prev.max_score} — ผลครั้งนี้จะบันทึกเป็นครั้งใหม่ ประวัติเดิมยังเก็บไว้</div>` : ''}
     <div class="small muted" style="margin-top:10px">Yes = 2 คะแนน · No = 0 · ข้อ ★ ต้อง Yes ทุกข้อ · ผ่านเมื่อ ★ ครบ และคะแนน ≥ ${meta.pass}/${meta.max} (90%)</div>
+    ${dropped ? `<div class="notice" style="margin-top:10px">⚠️ แอดมินเพิ่งแก้แบบฟอร์ม Station นี้ — ข้อที่ถูกแก้ ${dropped} ข้อต้องตอบใหม่ (ข้อที่ไม่เปลี่ยนยังเก็บคำตอบไว้)</div>` : ''}
   </div>
   <div class="card" id="items">${items.map(itemHtml).join('')}</div>
   <div class="card">
@@ -483,12 +496,19 @@ function renderEvalForm(id, stNo, round) {
     if (!confirm(`ยืนยันบันทึกผล ${station.name} รอบ ${round} ของ ${emp.full_name}?`)) return;
     ev.target.disabled = true;
     try {
-      const r = await rpc('submit_evaluation', { p_token: S.token, p_emp_id: id, p_station: stNo, p_round: round, p_answers: ans.answers, p_note: ans.note });
+      const r = await rpc('submit_evaluation', { p_token: S.token, p_emp_id: id, p_station: stNo, p_round: round, p_answers: ans.answers, p_note: ans.note, p_form_version: formVer });
       delete S.draft[key];
       S.data.evaluations.push(r); buildIndex();
       if (r.passed && round === 2 && empStatus(id).r2All && !idx.train[id]) S.data.training.push({ emp_id: id, status: 'waiting' }), buildIndex();
       showResult(r, emp, station);
-    } catch (x) { toast(x.message, true); ev.target.disabled = false; }
+    } catch (x) {
+      if (/FORM_CHANGED/.test(x.message)) {
+        try { S.form = await rpc('get_form', { p_token: S.token }); } catch (_) {}
+        toast('แอดมินเพิ่งแก้แบบฟอร์ม — ตรวจข้อที่ว่างแล้วกดบันทึกอีกครั้ง', true);
+        renderEvalForm(id, stNo, round); return;
+      }
+      toast(x.message, true); ev.target.disabled = false;
+    }
   };
 }
 function showResult(r, emp, station) {
@@ -513,7 +533,19 @@ function showResult(r, emp, station) {
 function renderEvalDetail(evId) {
   const e = S.data.evaluations.find(x => x.id === evId);
   if (!e) { $app.innerHTML = `<div class="card center">ไม่พบข้อมูล <a href="#/">กลับ</a></div>`; return; }
-  const station = stations().find(s => s.station_no === e.station_no);
+  let form = S.form;
+  if (e.form_version && e.form_version !== S.form.version) {
+    form = (S.formCache ||= {})[e.form_version];
+    if (!form) {
+      $app.innerHTML = '<div class="center muted">กำลังโหลดแบบฟอร์มเวอร์ชันที่ใช้ประเมิน…</div>';
+      rpc('get_form_version', { p_token: S.token, p_version: e.form_version })
+        .then(fv => { S.formCache[e.form_version] = fv; if (location.hash === `#/ev/${evId}`) renderEvalDetail(evId); })
+        .catch(x => toast(x.message, true));
+      return;
+    }
+  }
+  const station = form.stations.find(s => s.station_no === e.station_no);
+  const evItems = form.items.filter(i => i.station_no === e.station_no);
   const lab = { Y: ['Yes', 'y'], N: ['No', 'n'], NA: ['N/A', 'na'] };
   $app.innerHTML = `
   <div class="row space noprint"><a href="#/emp/${encodeURIComponent(e.emp_id)}" class="btn sm">← กลับ</a><button class="btn sm" onclick="window.print()">พิมพ์ / PDF</button></div>
@@ -528,8 +560,9 @@ function renderEvalDetail(evId) {
     </div>
     <div class="result-big ${e.passed ? 'pass' : 'fail'}">${e.passed ? 'ผ่าน' : 'ไม่ผ่าน'} · ${e.score}/${e.max_score}</div>
     <div class="small">ต้อง ≥ ${e.pass_score} · ★ ${e.critical_yes}/${e.critical_total}</div>
+    ${e.form_version ? `<div class="small muted">แบบฟอร์มเวอร์ชัน ${e.form_version}${e.form_version !== S.form.version ? ' (ก่อนแอดมินแก้ไขฟอร์ม — แสดงข้อตามที่ใช้ประเมินตอนนั้น)' : ''}</div>` : ''}
   </div>
-  <div class="card">${itemsOf(e.station_no).map(it => { const a = e.answers[it.code]; const l = lab[a] || ['-', '']; return `
+  <div class="card">${evItems.map(it => { const a = e.answers[it.code]; const l = lab[a] || ['-', '']; return `
     <div class="item"><div class="code">${esc(it.code)}</div><div><div class="txt">${esc(it.text)}${it.critical ? '<span class="crit">★</span>' : ''}</div></div>
     <div class="ans ro"><span class="seg ${l[1]} on">${l[0]}</span></div></div>`; }).join('')}</div>
   ${e.note ? `<div class="card"><b>ข้อสังเกต / สิ่งที่ต้อง OJT</b><p style="white-space:pre-wrap;margin:6px 0 0">${esc(e.note)}</p></div>` : ''}`;
@@ -538,12 +571,13 @@ function renderEvalDetail(evId) {
 // ---------------------------------------------------------------- Admin
 function renderAdmin(tab) {
   tab = tab || 'overview';
-  const tabs = [['overview', 'ภาพรวม'], ['cert', 'Certified & อบรม TTT'], ['staff', 'พนักงาน'], ['history', 'ประวัติการประเมิน'], ['import', 'นำเข้าข้อมูล'], ['users', 'ผู้ใช้']];
+  const tabs = [['overview', 'ภาพรวม'], ['cert', 'Certified & อบรม TTT'], ['staff', 'พนักงาน'], ['history', 'ประวัติการประเมิน'], ['form', 'แบบฟอร์ม'], ['import', 'นำเข้าข้อมูล'], ['users', 'ผู้ใช้']];
   $app.innerHTML = `<h1>แอดมิน</h1>${flowHtml(3)}
     <div class="tabs" style="margin-top:12px">${tabs.map(([k, l]) => `<a class="tab ${tab === k ? 'on' : ''}" href="#/admin/${k}">${l}</a>`).join('')}</div>
     <div id="adm"></div>`;
   const el = document.getElementById('adm');
-  ({ overview: admOverview, cert: admCert, staff: admStaff, history: admHistory, import: admImport, users: admUsers }[tab] || admOverview)(el);
+  if (tab === 'form') S.ui.formVers = null;
+  ({ form: admForm, overview: admOverview, cert: admCert, staff: admStaff, history: admHistory, import: admImport, users: admUsers }[tab] || admOverview)(el);
 }
 const serviceStaff = () => S.data.staff.filter(s => (s.active && SERVICE_POSITIONS.includes(s.position)) || (idx.evByEmp[s.emp_id] || []).length);
 
@@ -678,7 +712,7 @@ function admHistory(el) {
     document.getElementById('hx').onclick = () => exportXlsx('Evaluation_history', list.map(e => {
       const o = { 'วันที่': fmtDT(e.created_at), 'รหัสพนักงาน': e.emp_id, 'ชื่อ': e.emp_name, 'ตำแหน่ง': e.emp_position, 'สาขา': storeLabel(e.store_code), 'Area Coach': idx.store[e.store_code]?.ac_name || '',
         'Station': stations().find(s => s.station_no === e.station_no)?.name, 'รอบ': e.round, 'ครั้งที่': e.attempt_no, 'คะแนน': e.score, 'เต็ม': e.max_score, 'เกณฑ์': e.pass_score,
-        '★ Yes': `${e.critical_yes}/${e.critical_total}`, 'ผล': e.passed ? 'ผ่าน' : 'ไม่ผ่าน', 'ผู้ประเมิน': e.evaluator_name, 'ข้อสังเกต': e.note || '' };
+        '★ Yes': `${e.critical_yes}/${e.critical_total}`, 'ผล': e.passed ? 'ผ่าน' : 'ไม่ผ่าน', 'ผู้ประเมิน': e.evaluator_name, 'ข้อสังเกต': e.note || '', 'แบบฟอร์มเวอร์ชัน': e.form_version || '' };
       for (const [k, v] of Object.entries(e.answers)) o['ข้อ ' + k] = v;
       return o;
     }));
@@ -691,6 +725,107 @@ function exportXlsx(name, rows) {
   const ws = XLSX.utils.json_to_sheet(rows), wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'Data');
   XLSX.writeFile(wb, `${name}_${ymd(new Date())}.xlsx`);
+}
+
+// ---------------------------------------------------------------- Admin: form editor
+function admForm(el) {
+  const f = S.ui.form ||= { st: 1, draft: null, dirty: false, base: 0 };
+  const load = () => {
+    const s = stations().find(x => x.station_no === f.st) || stations()[0]; f.st = s.station_no;
+    f.draft = { name: s.name, subtitle: s.subtitle || '',
+      items: itemsOf(s.station_no).map(i => ({ text: i.text, source: i.source || '', critical: !!i.critical, na_allowed: !!i.na_allowed })) };
+    f.dirty = false; f.base = S.form.version;
+  };
+  if (!f.draft || (!f.dirty && f.base !== S.form.version)) load();
+  const d = f.draft;
+  const sum = () => { const max = d.items.length * 2; return `${d.items.length} ข้อ · เต็ม ${max} · ผ่าน ≥ ${Math.ceil(max * 0.9)} (90%) · ★ ${d.items.filter(i => i.critical).length} ข้อ`; };
+  const row = (it, i) => `
+    <div class="fe-item" data-i="${i}">
+      <div class="fe-head"><b>ข้อ ${f.st}.${i + 1}</b>
+        <label class="small"><input type="checkbox" data-k="critical" ${it.critical ? 'checked' : ''}> ★ Critical (ต้อง Yes)</label>
+        <label class="small ${it.critical ? 'muted' : ''}"><input type="checkbox" data-k="na_allowed" ${it.na_allowed ? 'checked' : ''} ${it.critical ? 'disabled' : ''}> เลือก N/A ได้</label>
+        <span class="fe-btns"><button class="btn sm" data-act="up" ${i ? '' : 'disabled'} title="เลื่อนขึ้น">↑</button><button class="btn sm" data-act="down" ${i < d.items.length - 1 ? '' : 'disabled'} title="เลื่อนลง">↓</button><button class="btn sm" data-act="del">ลบ</button></span>
+      </div>
+      <textarea class="i" data-k="text" rows="2" placeholder="ข้อความที่ใช้ประเมิน">${esc(it.text)}</textarea>
+      <input class="i" data-k="source" placeholder="ที่มา เช่น SOO, GEL (ไม่ใส่ก็ได้)" value="${esc(it.source)}">
+    </div>`;
+  el.innerHTML = `
+  <div class="notice">แก้แล้ว<b>มีผลกับการประเมินครั้งถัดไปทันที</b> · ผลที่ประเมินไปแล้วไม่เปลี่ยน และเปิดดูตามแบบฟอร์มเดิมได้ · เลขข้อเรียงใหม่ให้อัตโนมัติ · ตอนนี้ใช้แบบฟอร์มเวอร์ชัน ${S.form.version}</div>
+  <div class="tabs" style="margin-top:12px">${stations().map(s => `<button class="tab ${s.station_no === f.st ? 'on' : ''}" data-st="${s.station_no}">${esc(s.name)}</button>`).join('')}</div>
+  <div class="card"><div class="grid g2">
+    <div><label class="f" style="margin-top:0">ชื่อ Station</label><input class="i" id="feName" value="${esc(d.name)}"></div>
+    <div><label class="f" style="margin-top:0">คำอธิบายใต้ชื่อ</label><input class="i" id="feSub" value="${esc(d.subtitle)}"></div>
+  </div></div>
+  <div class="card" id="feItems">${d.items.map(row).join('')}<button class="btn" id="feAdd" style="margin-top:12px">+ เพิ่มข้อ</button></div>
+  <div class="sticky-foot">
+    <div class="score"><span id="feSum">${sum()}</span> <span class="chip wait ${f.dirty ? '' : 'hidden'}" id="feDirty">ยังไม่บันทึก</span></div>
+    <div class="row"><button class="btn" id="feReset" ${f.dirty ? '' : 'disabled'}>ยกเลิกการแก้ไข</button><button class="btn primary" id="feSave" ${f.dirty ? '' : 'disabled'}>บันทึก Station นี้</button></div>
+  </div>
+  <h3 style="margin-top:20px">ประวัติการแก้ไขแบบฟอร์ม</h3>
+  <div id="feVers" class="muted small">กำลังโหลด…</div>`;
+
+  const redraw = () => admForm(el);
+  const dirty = () => { f.dirty = true; ['feReset', 'feSave'].forEach(id => document.getElementById(id).disabled = false); document.getElementById('feDirty').classList.remove('hidden'); };
+  el.querySelectorAll('[data-st]').forEach(b => b.onclick = () => {
+    if (+b.dataset.st === f.st) return;
+    if (f.dirty && !confirm('มีการแก้ไข Station นี้ที่ยังไม่บันทึก — ทิ้งการแก้ไข?')) return;
+    f.st = +b.dataset.st; f.draft = null; redraw();
+  });
+  document.getElementById('feName').oninput = e => { d.name = e.target.value; dirty(); };
+  document.getElementById('feSub').oninput = e => { d.subtitle = e.target.value; dirty(); };
+  const box = document.getElementById('feItems');
+  box.oninput = e => { const k = e.target.dataset.k; if (k !== 'text' && k !== 'source') return; d.items[+e.target.closest('.fe-item').dataset.i][k] = e.target.value; dirty(); };
+  box.onchange = e => {
+    const k = e.target.dataset.k; if (k !== 'critical' && k !== 'na_allowed') return;
+    const it = d.items[+e.target.closest('.fe-item').dataset.i]; it[k] = e.target.checked;
+    if (k === 'critical' && it.critical) it.na_allowed = false;
+    f.dirty = true; redraw();
+  };
+  box.onclick = e => {
+    const b = e.target.closest('[data-act]'); if (!b) return;
+    const i = +b.closest('.fe-item').dataset.i, act = b.dataset.act;
+    if (act === 'del') {
+      if (d.items.length === 1) return toast('แต่ละ Station ต้องมีอย่างน้อย 1 ข้อ', true);
+      if (d.items[i].text.trim() && !confirm(`ลบข้อ ${f.st}.${i + 1}?\n"${d.items[i].text}"`)) return;
+      d.items.splice(i, 1);
+    } else { const j = act === 'up' ? i - 1 : i + 1; [d.items[i], d.items[j]] = [d.items[j], d.items[i]]; }
+    f.dirty = true; redraw();
+  };
+  document.getElementById('feAdd').onclick = () => {
+    d.items.push({ text: '', source: '', critical: false, na_allowed: false }); f.dirty = true; redraw();
+    const t = [...el.querySelectorAll('.fe-item textarea')].pop(); t.focus(); t.scrollIntoView({ block: 'center' });
+  };
+  document.getElementById('feReset').onclick = () => { if (confirm('ยกเลิกการแก้ไขทั้งหมดของ Station นี้?')) { load(); redraw(); } };
+  document.getElementById('feSave').onclick = async e => {
+    const empty = d.items.findIndex(it => !it.text.trim());
+    if (!d.name.trim()) return toast('กรุณาใส่ชื่อ Station', true);
+    if (empty >= 0) { toast(`ข้อ ${f.st}.${empty + 1} ยังไม่มีข้อความ`, true); el.querySelectorAll('.fe-item textarea')[empty].focus(); return; }
+    if (!confirm(`บันทึก ${d.name}\n${sum()}\n\nมีผลกับการประเมินครั้งถัดไปทันที ผลที่ประเมินไปแล้วไม่เปลี่ยน`)) return;
+    e.target.disabled = true;
+    try {
+      S.form = await rpc('admin_save_station', { p_token: S.token, p_station: f.st, p_name: d.name, p_subtitle: d.subtitle, p_items: d.items, p_base_version: f.base });
+      f.draft = null; S.ui.formVers = null; toast(`บันทึกแล้ว — แบบฟอร์มเวอร์ชัน ${S.form.version}`); redraw();
+    } catch (x) { toast(x.message, true); e.target.disabled = false; }
+  };
+
+  const drawVers = vers => {
+    const vb = document.getElementById('feVers'); if (!vb) return;
+    vb.className = '';
+    vb.innerHTML = `<div class="tbl-wrap"><table><thead><tr><th class="c">เวอร์ชัน</th><th>วันที่</th><th>โดย</th><th>รายการ</th><th class="c">ข้อ</th><th class="c">ผลประเมินที่ใช้</th><th></th></tr></thead><tbody>
+      ${vers.map(v => `<tr><td class="c">${v.version}</td><td class="nowrap">${fmtDT(v.created_at)}</td><td>${esc(v.created_by || '')}</td><td>${esc(v.note || '')}</td><td class="c">${v.items}</td><td class="c">${v.evaluations}</td>
+        <td class="nowrap">${v.version === S.form.version ? '<span class="chip pass">ใช้อยู่</span>' : `<button class="btn sm" data-restore="${v.version}">ย้อนกลับเป็นเวอร์ชันนี้</button>`}</td></tr>`).join('')}
+    </tbody></table></div>`;
+    vb.querySelectorAll('[data-restore]').forEach(b => b.onclick = async () => {
+      const v = +b.dataset.restore;
+      if (!confirm(`ย้อนแบบฟอร์มทั้ง 7 Station กลับเป็นเวอร์ชัน ${v}?\n\nระบบบันทึกเป็นเวอร์ชันใหม่ ประวัติเดิมไม่หาย${f.dirty ? '\nการแก้ไขที่ยังไม่บันทึกจะหายไป' : ''}`)) return;
+      try {
+        S.form = await rpc('admin_restore_form', { p_token: S.token, p_version: v, p_base_version: S.form.version });
+        f.draft = null; S.ui.formVers = null; toast(`ย้อนกลับแล้ว — แบบฟอร์มเวอร์ชัน ${S.form.version}`); redraw();
+      } catch (x) { toast(x.message, true); }
+    });
+  };
+  if (S.ui.formVers) drawVers(S.ui.formVers);
+  else rpc('admin_form_versions', { p_token: S.token }).then(v => { S.ui.formVers = v; drawVers(v); }).catch(x => { const vb = document.getElementById('feVers'); if (vb) vb.textContent = x.message; });
 }
 
 // ---------------------------------------------------------------- Admin: import

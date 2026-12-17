@@ -151,3 +151,11 @@ td.c,th.c{text-align:center}
   .card{border:0;padding:0}
   main{padding:0}
 }
+
+/* admin: form editor */
+.fe-item{display:grid;gap:6px;padding:14px 0;border-bottom:1px solid var(--line)}
+.fe-item:first-child{padding-top:0}
+.fe-head{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px}
+.fe-head label{display:flex;align-items:center;gap:5px;cursor:pointer}
+.fe-btns{margin-left:auto;display:flex;gap:4px}
+.fe-item textarea.i{min-height:58px}
