@@ -269,3 +269,64 @@ details summary{cursor:pointer}
 .fe-head label{display:flex;align-items:center;gap:6px;cursor:pointer}
 .fe-btns{margin-left:auto;display:flex;gap:4px}
 .fe-item textarea.i{min-height:58px}
+
+/* ================================================ phone & iPad (touch) tuning */
+html{-webkit-tap-highlight-color:transparent}
+button,a,.emp,.seg,.tab,tr.click{touch-action:manipulation}
+.topbar{padding-top:max(12px,env(safe-area-inset-top));padding-left:max(14px,env(safe-area-inset-left));padding-right:max(14px,env(safe-area-inset-right))}
+main{padding-bottom:calc(100px + env(safe-area-inset-bottom))}
+.sticky-foot{bottom:max(14px,calc(env(safe-area-inset-bottom) + 8px))}
+
+/* touch screens: bigger targets, no hover-lift, pressed feedback instead */
+@media (hover:none),(pointer:coarse){
+  .btn{min-height:44px}
+  .btn.sm{min-height:40px;padding:8px 14px;font-size:14px}
+  .tab{min-height:44px;padding:10px 18px;font-size:15px}
+  .seg{min-height:52px;font-size:16px}
+  input.i,select.i,textarea.i{font-size:16px;min-height:48px} /* 16px stops iOS zoom on focus */
+  input[type=checkbox]{width:22px;height:22px}
+  .emp:hover,.st-card:hover{transform:none;box-shadow:var(--shadow);border-color:var(--line)}
+  .emp:active,.st-card:active{transform:scale(.985);background:#fff8f2;border-color:var(--accent-line)}
+  tr.click:active td{background:#fff1e5}
+  .dot{width:18px;height:18px}
+  .dot.p::after{left:5.5px;top:2.5px;width:4.5px;height:8px}
+  th,td{padding:13px 14px}
+}
+
+/* iPad (portrait & landscape) */
+@media (min-width:641px) and (max-width:1180px){
+  main{padding-left:24px;padding-right:24px}
+  .kpis{grid-template-columns:repeat(3,1fr)}
+  .g2{grid-template-columns:repeat(2,1fr)}
+  .item{grid-template-columns:48px 1fr auto;align-items:center}
+  .item .ans{grid-column:3;grid-row:1;justify-content:flex-end}
+  .seg{min-width:104px}
+  .emp{padding:16px 20px}
+  .login-wrap{grid-template-columns:1fr 1fr;min-height:calc(100vh - 40px)}
+}
+@media (min-width:641px) and (max-width:900px){
+  .item{grid-template-columns:44px 1fr}
+  .item .ans{grid-column:2;grid-row:auto;justify-content:flex-start}
+  .login-wrap{grid-template-columns:1fr;max-width:560px}
+  .login-steps{display:grid}
+}
+
+/* phones: full-width answer buttons, search on its own line */
+@media (max-width:640px){
+  .row > input.i.search{flex-basis:100%}
+  .row > select.i{max-width:none!important;flex:1}
+  .tabs{margin-left:-14px;margin-right:-14px;padding:0 14px}
+  .g2{grid-template-columns:1fr}
+  .st-card .rr{flex-wrap:wrap}
+  .info-grid{grid-template-columns:1fr 1fr}
+  .tbl-wrap{margin-left:-2px;margin-right:-2px}
+}
+@media (max-width:640px){
+  .brand-title{white-space:nowrap}
+  .emp{flex-direction:column;align-items:stretch;gap:10px}
+  .dotsbox{flex-direction:row;flex-wrap:wrap;justify-content:flex-start;gap:6px 14px;padding-top:10px;border-top:1px solid var(--line)}
+  .kpi:last-child:nth-child(odd){grid-column:1/-1}
+}
+@media (max-width:430px){
+  .brand > div{display:none}
+}
