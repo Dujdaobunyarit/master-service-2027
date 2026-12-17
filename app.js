@@ -125,20 +125,34 @@ async function doLogout(silent) {
 function renderLogin() {
   document.getElementById('topbar').classList.add('hidden');
   $app.innerHTML = `
-  <div class="login card">
-    <div class="logo">MS</div>
-    <h1 style="text-align:center">Master Service 2027</h1>
-    <p class="muted" style="text-align:center;margin-top:0">แบบประเมิน Certify Service by Job Station</p>
-    <form id="lf">
-      <label class="f">ชื่อผู้ใช้ (รหัสพนักงาน)</label>
-      <input class="i" id="lu" autocomplete="username" required autofocus>
-      <label class="f">รหัสผ่าน</label>
-      <input class="i" id="lp" type="password" autocomplete="current-password" required>
-      <div class="err" id="lerr"></div>
-      <button class="btn primary block" type="submit">เข้าสู่ระบบ</button>
-    </form>
-    <p class="small muted" style="margin-top:14px">ชื่อผู้ใช้ = รหัสพนักงาน · รหัสผ่านเริ่มต้น: Area Coach = รหัสพนักงาน, Store Manager = Welcome1</p>
-    <p class="small muted" style="margin-top:4px"><b>ลืมรหัสผ่าน?</b> แจ้งแอดมินให้กด "รีเซ็ตรหัส" แล้วเข้าด้วยรหัสเริ่มต้นด้านบน ระบบจะให้ตั้งรหัสใหม่ทันที</p>
+  <div class="login-wrap">
+    <section class="login-hero">
+      <div class="eyebrow">Bonchon · Certify Service by Job Station</div>
+      <div class="display">Master<br><em>Service</em> 2027</div>
+      <p>แบบประเมินพนักงานบริการ 7 Station · 2 รอบ — Store Manager ประเมินรอบ 1, Area Coach ประเมินรอบ 2 ในกะจริง</p>
+      <ol class="login-steps">
+        <li><b>1</b><span>เลือกพนักงาน แล้วเลือก Station ที่จะประเมิน</span></li>
+        <li><b>2</b><span>กด Yes / No ทีละข้อ ระบบคิดคะแนนให้ทันที</span></li>
+        <li><b>3</b><span>ผ่านครบ 7 Station ทั้ง 2 รอบ = Certified → อบรม TTT</span></li>
+      </ol>
+    </section>
+    <div class="login card">
+      <div class="logo">MS</div>
+      <h2>เข้าสู่ระบบ</h2>
+      <div class="muted small">ใช้รหัสพนักงานเป็นชื่อผู้ใช้</div>
+      <form id="lf">
+        <label class="f">ชื่อผู้ใช้ (รหัสพนักงาน)</label>
+        <input class="i" id="lu" autocomplete="username" required autofocus>
+        <label class="f">รหัสผ่าน</label>
+        <input class="i" id="lp" type="password" autocomplete="current-password" required>
+        <div class="err" id="lerr"></div>
+        <button class="btn primary block" type="submit">เข้าสู่ระบบ →</button>
+      </form>
+      <div class="help">
+        <p class="small muted" style="margin:0">รหัสผ่านเริ่มต้น: Area Coach = รหัสพนักงาน, Store Manager = Welcome1</p>
+        <p class="small muted" style="margin:6px 0 0"><b>ลืมรหัสผ่าน?</b> Store Manager แจ้ง Area Coach ของร้าน (หรือแอดมิน) · Area Coach แจ้งแอดมิน ให้กด "รีเซ็ตรหัส" แล้วเข้าด้วยรหัสเริ่มต้นด้านบน ระบบจะให้ตั้งรหัสใหม่ทันที</p>
+      </div>
+    </div>
   </div>`;
   document.getElementById('lf').onsubmit = doLogin;
 }
@@ -184,6 +198,7 @@ async function boot() {
   } catch (x) { if (S.token) toast(x.message, true); if (!S.token) return; renderLogin(); return; }
   const tb = document.getElementById('topbar'); tb.classList.remove('hidden');
   document.getElementById('whoName').textContent = `${S.user.full_name || S.user.username} · ${ROLE_TH[S.user.role]}`;
+  document.getElementById('whoAv').textContent = (S.user.full_name || S.user.username || '?').replace(/^(นาย|นางสาว|นาง|Mr\.?|Ms\.?|Mrs\.?)\s*/i, '').trim().charAt(0).toUpperCase();
   subscribeRealtime();
   route();
 }
@@ -195,7 +210,7 @@ function subscribeRealtime() {
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'change_feed' }, () => {
       clearTimeout(reloadTimer);
       reloadTimer = setTimeout(async () => {
-        try { await loadData(); if (!/^#\/(eval\/|pw|admin\/(import|users|cert|form))/.test(location.hash)) route(true); } catch (_) {}
+        try { await loadData(); if (!/^#\/(eval\/|pw|ac\/sm|admin\/(import|users|cert|form))/.test(location.hash)) route(true); } catch (_) {}
       }, 1200);
     })
     .subscribe(st => document.getElementById('liveDot').classList.toggle('on', st === 'SUBSCRIBED'));
@@ -323,6 +338,10 @@ function renderAC(tab) {
         const k = { r1: 0, r2: 0, cert: 0 }; st.forEach(x => { const t = empStatus(x.emp_id).key; if (k[t] !== undefined) k[t]++; });
         return `<tr class="click" data-store="${esc(s.code)}"><td>${esc(s.store_name)}</td><td>${s.r1_by === 'ac' ? '<span class="chip wait">คุณ (AC)</span>' : esc(s.r1_name || '-') + (s.r1_by === 'asm' ? ' <span class="chip info">ASM</span>' : '')}</td><td class="c">${st.length}</td><td class="c">${k.r1 + k.r2 + k.cert}</td><td class="c">${k.r2}</td><td class="c">${k.cert}</td></tr>`;
       }).join('')}</tbody></table></div>`;
+  } else if (tab === 'sm') {
+    body = `<p class="muted small">บัญชี Store Manager / ASM ของร้านในเขตคุณ — ใครลืมรหัส กด 🔑 รีเซ็ตรหัส แล้วบอกให้เข้าด้วยรหัสพนักงาน + <b>Welcome1</b> ระบบจะให้ตั้งรหัสใหม่ทันที</p>
+      <input class="i search" id="smq" placeholder="ค้นหาชื่อ / รหัสพนักงาน / ร้าน" value="${esc(S.ui.smq || '')}" style="margin-bottom:10px">
+      <div id="smList" class="muted small">กำลังโหลด…</div>`;
   } else {
     body = filterBar('ac', { stores }) + empListHtml(applyFilter(staff, 'ac'), true);
   }
@@ -334,12 +353,40 @@ function renderAC(tab) {
     <div style="height:12px"></div>
     ${kpiHtml(staff.filter(s => SERVICE_POSITIONS.includes(s.position) || (idx.evByEmp[s.emp_id] || []).length))}
     <div class="tabs">
-      ${[...(fb.length ? [['r1', `รอบ 1 แทน SM (${fb.length} ร้าน)`]] : []), ['queue', 'คิวรอประเมินรอบ 2'], ['stores', 'สรุปรายร้าน'], ['all', 'พนักงานทั้งหมด']].map(([k, l]) => `<a class="tab ${tab === k ? 'on' : ''}" href="#/ac/${k}">${l}</a>`).join('')}
+      ${[...(fb.length ? [['r1', `รอบ 1 แทน SM (${fb.length} ร้าน)`]] : []), ['queue', 'คิวรอประเมินรอบ 2'], ['stores', 'สรุปรายร้าน'], ['all', 'พนักงานทั้งหมด'], ['sm', 'บัญชี SM / รีเซ็ตรหัส']].map(([k, l]) => `<a class="tab ${tab === k ? 'on' : ''}" href="#/ac/${k}">${l}</a>`).join('')}
     </div>
     ${body}`;
   if (!stores.length) $app.insertAdjacentHTML('beforeend', `<div class="notice">ยังไม่พบร้านในความดูแล — ตรวจสอบว่าอีเมลของคุณ (${esc(S.user.email || 'ไม่มี')}) ตรงกับคอลัมน์ "e-mail AC" ในไฟล์ Organization Operations</div>`);
   $app.querySelectorAll('tr[data-store]').forEach(tr => tr.onclick = () => { (S.ui.ac ||= { q: '', stage: 'all', allPos: false, store: '' }).store = tr.dataset.store; location.hash = '#/ac/all'; });
   if (tab === 'all') bindFilters(() => renderAC('all'));
+  if (tab === 'sm') acManagers();
+}
+
+// Area Coach: บัญชี SM/ASM ในเขต + รีเซ็ตรหัส
+async function acManagers() {
+  const box = document.getElementById('smList'); if (!box) return;
+  let list;
+  try { list = await rpc('ac_list_managers', { p_token: S.token }); } catch (x) { box.textContent = x.message; return; }
+  const draw = () => {
+    const q = (S.ui.smq || '').trim().toLowerCase();
+    const rows = list.filter(m => !q || `${m.username} ${m.full_name} ${storeLabel(m.store_code)}`.toLowerCase().includes(q));
+    box.className = '';
+    box.innerHTML = rows.length ? `<div class="tbl-wrap"><table><thead><tr><th>ร้าน</th><th>ชื่อ</th><th>ชื่อผู้ใช้</th><th>รหัสผ่าน</th><th></th></tr></thead><tbody>
+      ${rows.map(m => `<tr><td>${esc(storeLabel(m.store_code))}</td><td>${esc(m.full_name || '')}<div class="small muted">${esc(m.position || '')}</div></td><td>${esc(m.username)}</td>
+        <td>${m.must_change_pw ? '<span class="chip wait">ยังไม่ได้ตั้งรหัสเอง</span>' : '<span class="chip pass">ตั้งรหัสเองแล้ว</span>'}${m.pw_reset_at ? `<div class="small muted">รีเซ็ตล่าสุด ${fmtDT(m.pw_reset_at)} โดย ${esc(m.pw_reset_by || '')}</div>` : ''}</td>
+        <td class="nowrap"><button class="btn sm" data-acreset="${esc(m.username)}">🔑 รีเซ็ตรหัส</button></td></tr>`).join('')}
+      </tbody></table></div>` : `<div class="card center muted">${list.length ? 'ไม่พบบัญชีที่ค้นหา' : 'ยังไม่มีบัญชี Store Manager / ASM ในร้านที่คุณดูแล'}</div>`;
+    box.querySelectorAll('[data-acreset]').forEach(b => b.onclick = async () => {
+      const m = list.find(x => x.username === b.dataset.acreset);
+      if (!confirm(`รีเซ็ตรหัสผ่านของ ${m.full_name} (${m.username}) กลับเป็น Welcome1?\n\nเขาจะถูกออกจากระบบทุกเครื่อง และต้องตั้งรหัสใหม่ตอนเข้าครั้งถัดไป`)) return;
+      b.disabled = true;
+      try { await rpc('ac_reset_password', { p_token: S.token, p_username: m.username }); toast(`รีเซ็ตแล้ว — ${m.full_name} เข้าด้วย ${m.username} / Welcome1`); acManagers(); }
+      catch (x) { toast(x.message, true); b.disabled = false; }
+    });
+  };
+  draw();
+  const inp = document.getElementById('smq');
+  if (inp) inp.oninput = () => { S.ui.smq = inp.value; draw(); };
 }
 
 // ---------------------------------------------------------------- Employee page
@@ -390,7 +437,8 @@ function renderEmployee(id) {
 
   $app.innerHTML = `
   <div class="row space noprint"><a href="#/" class="btn sm">← กลับ</a><button class="btn sm" onclick="window.print()">พิมพ์ / PDF</button></div>
-  <div class="card" style="margin-top:10px">
+  <div class="card emp-hero" style="margin-top:10px">
+   <div>
     <h1>${esc(emp.full_name)}</h1>
     <div class="info-grid" style="margin-top:8px">
       <div><span>รหัสพนักงาน</span>${esc(emp.emp_id)}</div>
@@ -402,6 +450,10 @@ function renderEmployee(id) {
       <div><span>อบรม TTT</span>${tr ? `<span class="chip ${TRAIN_CHIP[tr.status]}">${TRAIN_TH[tr.status]}</span>${tr.session_date ? ' ' + fmtDate(tr.session_date) : ''}` : '-'}</div>
     </div>
     <div style="margin-top:12px">${certText}</div>
+   </div>
+   ${(() => { const tot = stations().length * 2, done = st.pass1 + st.pass2, p = tot ? Math.round(done / tot * 100) : 0;
+     return `<div class="ring-box"><div class="ring ${p === 100 ? 'done' : ''}" style="--p:${p}"><div class="v"><b>${p}%</b><span>ความคืบหน้า</span></div></div>
+       <div class="small muted">ผ่านแล้ว ${done} จาก ${tot} Station<br>รอบ 1: ${st.pass1}/${stations().length} · รอบ 2: ${st.pass2}/${stations().length}</div></div>`; })()}
   </div>
 
   <h2>Station</h2>
@@ -472,6 +524,7 @@ function renderEvalForm(id, stNo, round) {
     <textarea class="i" id="note" placeholder="เช่น ต้องฝึกการแจ้งเวลารอ…">${esc(ans.note)}</textarea>
   </div>
   <div class="sticky-foot">
+    <div class="progress"><i id="prog" style="width:0"></i></div>
     <div class="score" id="live"></div>
     <button class="btn primary" id="submitEv">บันทึกผลประเมิน</button>
   </div>`;
@@ -480,6 +533,7 @@ function renderEvalForm(id, stNo, round) {
     let sc = 0, cy = 0, done = 0;
     for (const it of items) { const a = ans.answers[it.code]; if (a) done++; if (a === 'Y' || a === 'NA') sc += 2; if (it.critical && a === 'Y') cy++; }
     const full = done === items.length, pass = full && cy === meta.crit && sc >= meta.pass;
+    document.getElementById('prog').style.width = (items.length ? done / items.length * 100 : 0) + '%';
     document.getElementById('live').innerHTML = `ตอบแล้ว ${done}/${items.length} · คะแนน <b>${sc}</b>/${meta.max} (ผ่าน ≥ ${meta.pass}) · <span class="star">★</span> ${cy}/${meta.crit}
       ${full ? `<span class="chip ${pass ? 'pass' : 'fail'}">${pass ? 'ผ่าน' : 'ไม่ผ่าน'}</span>` : '<span class="chip none">ยังไม่ครบ</span>'}`;
   };
@@ -962,7 +1016,7 @@ async function admUsers(el) {
       <select class="i" id="ur" style="max-width:180px"><option value="">ทุกประเภท</option><option value="admin">แอดมิน</option><option value="ac">Area Coach</option><option value="sm">Store Manager</option></select>
     </div>
     <div class="tbl-wrap"><table><thead><tr><th>ชื่อผู้ใช้</th><th>ชื่อ</th><th>ประเภท</th><th>ร้าน/อีเมล</th><th>สถานะ</th><th></th></tr></thead><tbody>
-    ${list.map(u => `<tr><td>${esc(u.username)}<div style="margin-top:6px"><button class="btn sm nowrap" data-reset="${esc(u.username)}">🔑 รีเซ็ตรหัส</button></div></td><td>${esc(u.full_name || '')}<div class="small muted">${esc(u.position || '')}</div></td><td>${ROLE_TH[u.role]}</td>
+    ${list.map(u => `<tr><td>${esc(u.username)}<div style="margin-top:6px"><button class="btn sm nowrap" data-reset="${esc(u.username)}">🔑 รีเซ็ตรหัส</button></div>${u.pw_reset_at ? `<div class="small muted">รีเซ็ตล่าสุด ${fmtDT(u.pw_reset_at)}<br>โดย ${esc(u.pw_reset_by || '')}</div>` : ''}</td><td>${esc(u.full_name || '')}<div class="small muted">${esc(u.position || '')}</div></td><td>${ROLE_TH[u.role]}</td>
       <td>${u.role === 'sm' ? esc(storeLabel(u.store_code)) : esc(u.email || '')}</td>
       <td>${u.active ? '<span class="chip pass">ใช้งาน</span>' : '<span class="chip none">ปิด</span>'}</td>
       <td class="nowrap"><button class="btn sm" data-edit="${esc(u.username)}">แก้ไข</button></td></tr>`).join('')}
