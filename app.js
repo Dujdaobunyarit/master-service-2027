@@ -827,10 +827,10 @@ async function admUsers(el) {
       <select class="i" id="ur" style="max-width:180px"><option value="">ทุกประเภท</option><option value="admin">แอดมิน</option><option value="ac">Area Coach</option><option value="sm">Store Manager</option></select>
     </div>
     <div class="tbl-wrap"><table><thead><tr><th>ชื่อผู้ใช้</th><th>ชื่อ</th><th>ประเภท</th><th>ร้าน/อีเมล</th><th>สถานะ</th><th></th></tr></thead><tbody>
-    ${list.map(u => `<tr><td>${esc(u.username)}</td><td>${esc(u.full_name || '')}<div class="small muted">${esc(u.position || '')}</div></td><td>${ROLE_TH[u.role]}</td>
+    ${list.map(u => `<tr><td>${esc(u.username)}<div style="margin-top:6px"><button class="btn sm nowrap" data-reset="${esc(u.username)}">🔑 รีเซ็ตรหัส</button></div></td><td>${esc(u.full_name || '')}<div class="small muted">${esc(u.position || '')}</div></td><td>${ROLE_TH[u.role]}</td>
       <td>${u.role === 'sm' ? esc(storeLabel(u.store_code)) : esc(u.email || '')}</td>
       <td>${u.active ? '<span class="chip pass">ใช้งาน</span>' : '<span class="chip none">ปิด</span>'}</td>
-      <td class="nowrap"><button class="btn sm" data-edit="${esc(u.username)}">แก้ไข</button> <button class="btn sm" data-reset="${esc(u.username)}">รีเซ็ตรหัส</button></td></tr>`).join('')}
+      <td class="nowrap"><button class="btn sm" data-edit="${esc(u.username)}">แก้ไข</button></td></tr>`).join('')}
     </tbody></table></div>`;
     document.getElementById('ur').value = f.role;
     document.getElementById('ur').onchange = e => { f.role = e.target.value; draw(); };
