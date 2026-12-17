@@ -84,6 +84,10 @@ function monthsOfService(d) {
   const a = new Date(d), b = new Date();
   return Math.max(0, (b.getFullYear() - a.getFullYear()) * 12 + b.getMonth() - a.getMonth() - (b.getDate() < a.getDate() ? 1 : 0));
 }
+const R1_TH = { sm: 'Store Manager', asm: 'Assistant Store Manager (ร้านไม่มี SM)', ac: 'Area Coach (ร้านไม่มี SM/ASM)' };
+function r1By(code) { return idx.store[code]?.r1_by || 'sm'; }
+function r1Label(code) { const s = idx.store[code]; if (!s) return '-'; return s.r1_by === 'ac' ? `Area Coach ${s.ac_name || ''} (ร้านไม่มี SM/ASM)` : `${s.r1_name || '-'}${s.r1_by === 'asm' ? ' (ASM แทน SM)' : ''}`; }
+function acFallbackStores() { return S.data.stores.filter(s => s.active && s.r1_by === 'ac' && s.has_staff); }
 function storeLabel(code) { const s = idx.store[code]; return s ? s.store_name : (code || '-'); }
 function empById(id) {
   if (idx.staff[id]) return idx.staff[id];
@@ -302,15 +306,20 @@ function renderAC(tab) {
   const staff = S.data.staff.filter(s => codes.has(s.store_code) && (s.active || (idx.evByEmp[s.emp_id] || []).length));
   const stores = [...S.data.stores].filter(s => s.active).sort((a, b) => a.store_name.localeCompare(b.store_name));
   let body;
-  if (tab === 'queue') {
+  const fb = acFallbackStores();
+  if (tab === 'r1') {
+    const codesFb = new Set(fb.map(s => s.code));
+    const q = staff.filter(s => codesFb.has(s.store_code) && SERVICE_POSITIONS.includes(s.position) && !empStatus(s.emp_id).r1All);
+    body = `<p class="muted small">ร้านเหล่านี้ไม่มี Store Manager และ Assistant Store Manager ในไฟล์พนักงาน → ระบบให้ Area Coach เป็นผู้ประเมินรอบ 1 อัตโนมัติ</p>${empListHtml(q, true)}`;
+  } else if (tab === 'queue') {
     const q = staff.filter(s => { const st = empStatus(s.emp_id); return st.r1All && !st.r2All; });
     body = `<p class="muted small">พนักงานที่ผ่านรอบ 1 (Store Manager) ครบ 7 Station แล้ว รอ Area Coach ประเมินรอบ 2 ในกะจริง (แนะนำช่วง Peak Hour)</p>${empListHtml(q, true)}`;
   } else if (tab === 'stores') {
-    body = `<div class="tbl-wrap"><table><thead><tr><th>ร้าน</th><th class="c">พนักงานบริการ</th><th class="c">เริ่มประเมิน</th><th class="c">รอรอบ 2</th><th class="c">Certified</th></tr></thead><tbody>
+    body = `<div class="tbl-wrap"><table><thead><tr><th>ร้าน</th><th>ผู้ประเมินรอบ 1</th><th class="c">พนักงานบริการ</th><th class="c">เริ่มประเมิน</th><th class="c">รอรอบ 2</th><th class="c">Certified</th></tr></thead><tbody>
       ${stores.map(s => {
         const st = staff.filter(x => x.store_code === s.code && SERVICE_POSITIONS.includes(x.position));
         const k = { r1: 0, r2: 0, cert: 0 }; st.forEach(x => { const t = empStatus(x.emp_id).key; if (k[t] !== undefined) k[t]++; });
-        return `<tr class="click" data-store="${esc(s.code)}"><td>${esc(s.store_name)}</td><td class="c">${st.length}</td><td class="c">${k.r1 + k.r2 + k.cert}</td><td class="c">${k.r2}</td><td class="c">${k.cert}</td></tr>`;
+        return `<tr class="click" data-store="${esc(s.code)}"><td>${esc(s.store_name)}</td><td>${s.r1_by === 'ac' ? '<span class="chip wait">คุณ (AC)</span>' : esc(s.r1_name || '-') + (s.r1_by === 'asm' ? ' <span class="chip info">ASM</span>' : '')}</td><td class="c">${st.length}</td><td class="c">${k.r1 + k.r2 + k.cert}</td><td class="c">${k.r2}</td><td class="c">${k.cert}</td></tr>`;
       }).join('')}</tbody></table></div>`;
   } else {
     body = filterBar('ac', { stores }) + empListHtml(applyFilter(staff, 'ac'), true);
@@ -319,10 +328,11 @@ function renderAC(tab) {
     <h1>Area Coach · ${esc(S.user.full_name || '')}</h1>
     <div class="muted small">ดูแล ${stores.length} ร้าน</div>
     ${flowHtml(1)}
+    ${fb.length ? `<div class="notice" style="margin-top:10px">⚠️ ร้านที่ไม่มี Store Manager / ASM: <b>${fb.map(s => esc(s.store_name)).join(', ')}</b> — คุณเป็นผู้ประเมิน<b>รอบ 1</b>ของร้านนี้ด้วย (แท็บ "รอบ 1 แทน SM")</div>` : ''}
     <div style="height:12px"></div>
     ${kpiHtml(staff.filter(s => SERVICE_POSITIONS.includes(s.position) || (idx.evByEmp[s.emp_id] || []).length))}
     <div class="tabs">
-      ${[['queue', 'คิวรอประเมินรอบ 2'], ['stores', 'สรุปรายร้าน'], ['all', 'พนักงานทั้งหมด']].map(([k, l]) => `<a class="tab ${tab === k ? 'on' : ''}" href="#/ac/${k}">${l}</a>`).join('')}
+      ${[...(fb.length ? [['r1', `รอบ 1 แทน SM (${fb.length} ร้าน)`]] : []), ['queue', 'คิวรอประเมินรอบ 2'], ['stores', 'สรุปรายร้าน'], ['all', 'พนักงานทั้งหมด']].map(([k, l]) => `<a class="tab ${tab === k ? 'on' : ''}" href="#/ac/${k}">${l}</a>`).join('')}
     </div>
     ${body}`;
   if (!stores.length) $app.insertAdjacentHTML('beforeend', `<div class="notice">ยังไม่พบร้านในความดูแล — ตรวจสอบว่าอีเมลของคุณ (${esc(S.user.email || 'ไม่มี')}) ตรงกับคอลัมน์ "e-mail AC" ในไฟล์ Organization Operations</div>`);
@@ -336,7 +346,7 @@ function canEval(emp, round) {
   if (r === 'admin') return false;
   if (!emp.active && emp.active !== undefined) return false;
   if (r === 'sm') return round === 1 && emp.store_code === S.user.store_code;
-  if (r === 'ac') return round === 1 || empStatus(emp.emp_id).r1All;
+  if (r === 'ac') return round === 1 ? r1By(emp.store_code) === 'ac' : empStatus(emp.emp_id).r1All;
   return false;
 }
 function renderEmployee(id) {
@@ -385,6 +395,7 @@ function renderEmployee(id) {
       <div><span>ตำแหน่งปัจจุบัน</span>${esc(emp.position || '-')}</div>
       <div><span>สาขา</span>${esc(storeLabel(emp.store_code))}</div>
       <div><span>Area Coach</span>${esc(store.ac_name || '-')}</div>
+      <div><span>ผู้ประเมินรอบ 1</span>${esc(r1Label(emp.store_code))}</div>
       <div><span>อายุงาน (เดือน)</span>${monthsOfService(emp.hire_date)}</div>
       <div><span>อบรม TTT</span>${tr ? `<span class="chip ${TRAIN_CHIP[tr.status]}">${TRAIN_TH[tr.status]}</span>${tr.session_date ? ' ' + fmtDate(tr.session_date) : ''}` : '-'}</div>
     </div>
@@ -536,6 +547,21 @@ function renderAdmin(tab) {
 }
 const serviceStaff = () => S.data.staff.filter(s => (s.active && SERVICE_POSITIONS.includes(s.position)) || (idx.evByEmp[s.emp_id] || []).length);
 
+function admEvaluatorNotice() {
+  const fb = acFallbackStores(), asm = S.data.stores.filter(s => s.active && s.r1_by === 'asm');
+  if (!fb.length && !asm.length) return '';
+  return `<div class="card" style="border-color:var(--yellow-b);background:var(--yellow)">
+    <h3>⚠️ แจ้งเตือนผู้ประเมินรอบ 1 (ตั้งให้อัตโนมัติแล้ว)</h3>
+    ${fb.length ? `<p style="margin:4px 0"><b>${fb.length} ร้านไม่มี Store Manager และ ASM</b> → Area Coach ประเมินรอบ 1 แทน</p>
+    <div class="tbl-wrap" style="margin-bottom:8px"><table><thead><tr><th>ร้าน</th><th>Area Coach (ผู้ประเมินรอบ 1 + 2)</th><th class="c">พนักงานบริการ</th></tr></thead><tbody>
+    ${fb.map(s => `<tr><td>${esc(s.store_name)}</td><td>${esc(s.ac_name || '-')}</td><td class="c">${S.data.staff.filter(x => x.active && x.store_code === s.code && SERVICE_POSITIONS.includes(x.position)).length}</td></tr>`).join('')}
+    </tbody></table></div>` : ''}
+    ${asm.length ? `<details><summary class="small"><b>${asm.length} ร้านไม่มี Store Manager</b> → ใช้ Assistant Store Manager ประเมินรอบ 1 (กดดูรายชื่อ)</summary>
+      <div class="small" style="margin-top:6px">${asm.map(s => `${esc(s.store_name)} — ${esc(s.r1_name || '')}`).join('<br>')}</div></details>` : ''}
+    <div class="small muted" style="margin-top:6px">อยากให้คนอื่นประเมินแทน (เช่น Shift Manager) → แท็บ "ผู้ใช้" เพิ่มบัญชีประเภท Store Manager + รหัสร้าน</div>
+  </div>`;
+}
+
 function admOverview(el) {
   const staff = serviceStaff();
   const k = { new: 0, r1: 0, r2: 0, cert: 0 }; staff.forEach(s => k[empStatus(s.emp_id).key]++);
@@ -558,6 +584,7 @@ function admOverview(el) {
     <div class="kpi green"><div class="n">${k.cert}</div><div class="l">Certified</div></div>
     <div class="kpi red"><div class="n">${trained}</div><div class="l">อบรม TTT แล้ว</div></div>
   </div>
+  ${admEvaluatorNotice()}
   <h3>แยกตาม Area Coach</h3>
   <div class="tbl-wrap"><table><thead><tr><th>Area Coach</th><th class="c">ร้าน</th><th class="c">พนักงานบริการ</th><th class="c">เริ่มประเมิน</th><th class="c">รอรอบ 2</th><th class="c">Certified</th></tr></thead>
   <tbody>${Object.entries(acs).sort().map(([n, a]) => `<tr><td>${esc(n)}</td><td class="c">${a.stores}</td><td class="c">${a.staff}</td><td class="c">${a.started}</td><td class="c">${a.r2}</td><td class="c">${a.cert}</td></tr>`).join('')}</tbody></table></div>
@@ -765,7 +792,9 @@ async function handleFile(kind, file) {
         const msg = kind === 'org' ? `บันทึกร้าน ${r.stores} ร้าน · ปิด/ไม่อยู่ในไฟล์ ${r.closed} ร้าน`
           : kind === 'ac' ? `Area Coach ใหม่ ${r.new_users} คน · อัปเดต ${r.updated_users} คน`
           : `พนักงาน ${r.staff} คน · ไม่อยู่ในไฟล์แล้ว ${r.left} คน · บัญชี Store Manager ใหม่ ${r.new_managers} · อัปเดต ${r.updated_managers} · ปิด ${r.disabled_managers}`;
-        box.innerHTML = `<div class="notice">✔ ${msg}</div>`;
+        box.innerHTML = `<div class="notice">✔ ${msg}</div>` + (kind === 'staff' ? `
+          ${(r.ac_stores || []).length ? `<div class="notice" style="margin-top:8px">⚠️ <b>${r.ac_stores.length} ร้านไม่มี Store Manager และ ASM</b> → ให้ Area Coach ประเมินรอบ 1 อัตโนมัติ:<br>${r.ac_stores.map(esc).join('<br>')}</div>` : ''}
+          ${(r.asm_stores || []).length ? `<div class="small muted" style="margin-top:8px">${r.asm_stores.length} ร้านไม่มี Store Manager → ใช้ Assistant Store Manager ประเมินรอบ 1: ${r.asm_stores.map(esc).join(', ')}</div>` : ''}` : '');
         await loadData();
       } catch (x) { toast(x.message, true); e.target.disabled = false; e.target.textContent = 'ลองอีกครั้ง'; }
     };
