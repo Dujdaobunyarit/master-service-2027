@@ -189,7 +189,7 @@ function subscribeRealtime() {
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'change_feed' }, () => {
       clearTimeout(reloadTimer);
       reloadTimer = setTimeout(async () => {
-        try { await loadData(); if (!/^#\/eval\//.test(location.hash)) route(true); } catch (_) {}
+        try { await loadData(); if (!/^#\/(eval\/|pw|admin\/(import|users|cert))/.test(location.hash)) route(true); } catch (_) {}
       }, 1200);
     })
     .subscribe(st => document.getElementById('liveDot').classList.toggle('on', st === 'SUBSCRIBED'));
