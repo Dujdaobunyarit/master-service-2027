@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Master Service 2027 · Certify Service by Job Station</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header id="topbar" class="topbar hidden">
+    <div class="brand" onclick="location.hash='#/'">
+      <span class="logo">MS</span>
+      <div>
+        <div class="brand-title">Master Service 2027</div>
+        <div class="brand-sub">Certify Service by Job Station</div>
+      </div>
+    </div>
+    <div class="who">
+      <span id="whoName"></span>
+      <span id="liveDot" class="live" title="อัปเดตอัตโนมัติ"></span>
+      <button class="btn ghost sm" id="btnRefresh" title="โหลดข้อมูลใหม่">↻</button>
+      <button class="btn ghost sm" id="btnPw">เปลี่ยนรหัส</button>
+      <button class="btn ghost sm" id="btnLogout">ออก</button>
+    </div>
+  </header>
+  <main id="app"><div class="center muted">กำลังโหลด…</div></main>
+  <div id="toast" class="toast"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

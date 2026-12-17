@@ -1,0 +1,837 @@
+/* Master Service 2027 · Certify Service by Job Station (Bonchon)
+   หน้าเว็บไฟล์เดียว ใช้ Supabase (RPC) เก็บข้อมูล  */
+(() => {
+'use strict';
+
+const CFG = window.APP_CONFIG || {};
+const SERVICE_POSITIONS = ['Service Staff', 'Cashier', 'Team Lead-Service'];
+const ROLE_TH = { admin: 'แอดมิน', ac: 'Area Coach', sm: 'Store Manager' };
+const TRAIN_TH = { waiting: 'รอเรียกอบรม', invited: 'นัดอบรมแล้ว', trained: 'อบรม TTT แล้ว', absent: 'ไม่มา/เลื่อน' };
+const TRAIN_CHIP = { waiting: 'wait', invited: 'info', trained: 'pass', absent: 'fail' };
+
+const $app = document.getElementById('app');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmtDate = d => d ? new Date(d).toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' }) : '-';
+const fmtDT = d => d ? new Date(d).toLocaleString('th-TH', { day: 'numeric', month: 'short', year: '2-digit', hour: '2-digit', minute: '2-digit' }) : '-';
+const ymd = d => { if (!d) return ''; const x = new Date(d); if (isNaN(x)) return ''; return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`; };
+
+function toast(msg, isErr) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.className = 'toast show' + (isErr ? ' err' : '');
+  clearTimeout(t._h); t._h = setTimeout(() => t.className = 'toast', 3200);
+}
+
+// ---------------------------------------------------------------- state
+const S = {
+  token: localStorage.getItem('ms_token'),
+  user: null, form: null,
+  data: { stores: [], staff: [], evaluations: [], training: [] },
+  ui: {}, // filters ฯลฯ
+  draft: {} // คำตอบที่กำลังกรอก key = emp|station|round
+};
+
+let sb = null;
+const configured = CFG.SUPABASE_URL && !/YOUR-PROJECT/.test(CFG.SUPABASE_URL) && CFG.SUPABASE_ANON_KEY && !/YOUR-ANON/.test(CFG.SUPABASE_ANON_KEY);
+if (configured) sb = window.supabase.createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY, { auth: { persistSession: false } });
+
+async function rpc(fn, args) {
+  const { data, error } = await sb.rpc(fn, args);
+  if (error) {
+    if (/SESSION_EXPIRED/.test(error.message)) { doLogout(true); throw new Error('หมดเวลาเข้าระบบ กรุณาเข้าสู่ระบบใหม่'); }
+    throw new Error(error.message);
+  }
+  return data;
+}
+
+// ---------------------------------------------------------------- derived
+const idx = {};
+function buildIndex() {
+  idx.store = Object.fromEntries(S.data.stores.map(s => [s.code, s]));
+  idx.staff = Object.fromEntries(S.data.staff.map(s => [s.emp_id, s]));
+  idx.train = Object.fromEntries(S.data.training.map(t => [t.emp_id, t]));
+  idx.evByEmp = {};
+  for (const e of S.data.evaluations) (idx.evByEmp[e.emp_id] ||= []).push(e);
+  for (const k in idx.evByEmp) idx.evByEmp[k].sort((a, b) => new Date(a.created_at) - new Date(b.created_at) || a.id - b.id);
+  idx.status = {};
+}
+function stations() { return S.form ? S.form.stations : []; }
+function itemsOf(st) { return S.form.items.filter(i => i.station_no === st); }
+function stationMeta(st) {
+  const items = itemsOf(st); const max = items.length * 2;
+  return { max, pass: Math.ceil(max * 0.9), crit: items.filter(i => i.critical).length };
+}
+
+function empStatus(empId) {
+  if (idx.status[empId]) return idx.status[empId];
+  const evs = idx.evByEmp[empId] || [];
+  const n = stations().length || 7;
+  const r = { 1: {}, 2: {} }, cnt = { 1: {}, 2: {} };
+  for (const e of evs) { r[e.round][e.station_no] = e; cnt[e.round][e.station_no] = (cnt[e.round][e.station_no] || 0) + 1; }
+  const pass1 = Object.values(r[1]).filter(e => e.passed).length;
+  const pass2 = Object.values(r[2]).filter(e => e.passed).length;
+  const r1All = pass1 === n, r2All = pass2 === n;
+  let stage, chip;
+  if (r1All && r2All) { stage = 'Certified'; chip = 'pass'; }
+  else if (r1All && Object.keys(r[2]).length) { stage = `รอบ 2 ผ่าน ${pass2}/${n}`; chip = 'info'; }
+  else if (r1All) { stage = 'รอ AC ประเมินรอบ 2'; chip = 'wait'; }
+  else if (evs.length) { stage = `รอบ 1 ผ่าน ${pass1}/${n}`; chip = 'none'; }
+  else { stage = 'ยังไม่เริ่ม'; chip = 'none'; }
+  const key = r1All && r2All ? 'cert' : r1All ? 'r2' : evs.length ? 'r1' : 'new';
+  return (idx.status[empId] = { latest: r, count: cnt, pass1, pass2, r1All, r2All, stage, chip, key, evs, last: evs[evs.length - 1] });
+}
+function monthsOfService(d) {
+  if (!d) return '-';
+  const a = new Date(d), b = new Date();
+  return Math.max(0, (b.getFullYear() - a.getFullYear()) * 12 + b.getMonth() - a.getMonth() - (b.getDate() < a.getDate() ? 1 : 0));
+}
+function storeLabel(code) { const s = idx.store[code]; return s ? s.store_name : (code || '-'); }
+function empById(id) {
+  if (idx.staff[id]) return idx.staff[id];
+  const e = (idx.evByEmp[id] || [])[0];
+  return e ? { emp_id: id, full_name: e.emp_name, position: e.emp_position, store_code: e.store_code, active: false } : null;
+}
+function dotsHtml(st) {
+  const row = rd => `<div class="dots"><span class="lbl">R${rd}</span>${stations().map(s => {
+    const e = st.latest[rd][s.station_no]; return `<span class="dot ${e ? (e.passed ? 'p' : 'f') : ''}" title="${esc(s.name)}"></span>`;
+  }).join('')}</div>`;
+  return `<div class="dotsbox">${row(1)}${row(2)}</div>`;
+}
+
+// ---------------------------------------------------------------- auth
+async function doLogin(e) {
+  e.preventDefault();
+  const u = document.getElementById('lu').value.trim(), p = document.getElementById('lp').value;
+  const err = document.getElementById('lerr'); err.textContent = '';
+  const btn = e.submitter; if (btn) btn.disabled = true;
+  try {
+    const r = await rpc('login', { p_username: u, p_password: p });
+    S.token = r.token; S.user = r.user; localStorage.setItem('ms_token', r.token);
+    await boot();
+  } catch (x) { err.textContent = x.message; }
+  finally { if (btn) btn.disabled = false; }
+}
+async function doLogout(silent) {
+  if (S.token && !silent) { try { await sb.rpc('logout', { p_token: S.token }); } catch (_) {} }
+  S.token = null; S.user = null; localStorage.removeItem('ms_token');
+  if (S.channel) { sb.removeChannel(S.channel); S.channel = null; }
+  document.getElementById('topbar').classList.add('hidden');
+  location.hash = '#/'; renderLogin();
+}
+
+function renderLogin() {
+  document.getElementById('topbar').classList.add('hidden');
+  $app.innerHTML = `
+  <div class="login card">
+    <div class="logo">MS</div>
+    <h1 style="text-align:center">Master Service 2027</h1>
+    <p class="muted" style="text-align:center;margin-top:0">แบบประเมิน Certify Service by Job Station</p>
+    <form id="lf">
+      <label class="f">ชื่อผู้ใช้ (รหัสพนักงาน)</label>
+      <input class="i" id="lu" autocomplete="username" required autofocus>
+      <label class="f">รหัสผ่าน</label>
+      <input class="i" id="lp" type="password" autocomplete="current-password" required>
+      <div class="err" id="lerr"></div>
+      <button class="btn primary block" type="submit">เข้าสู่ระบบ</button>
+    </form>
+    <p class="small muted" style="margin-top:14px">ชื่อผู้ใช้ = รหัสพนักงาน · รหัสผ่านเริ่มต้น: Area Coach = รหัสพนักงาน, Store Manager = Welcome1 · ลืมรหัสติดต่อแอดมิน</p>
+  </div>`;
+  document.getElementById('lf').onsubmit = doLogin;
+}
+
+function renderChangePw(forced) {
+  $app.innerHTML = `
+  <div class="login card">
+    <h2>${forced ? 'ตั้งรหัสผ่านใหม่ก่อนเริ่มใช้งาน' : 'เปลี่ยนรหัสผ่าน'}</h2>
+    <form id="pf">
+      <label class="f">รหัสผ่านเดิม</label><input class="i" id="p0" type="password" required>
+      <label class="f">รหัสผ่านใหม่ (อย่างน้อย 6 ตัว)</label><input class="i" id="p1" type="password" minlength="6" required>
+      <label class="f">ยืนยันรหัสผ่านใหม่</label><input class="i" id="p2" type="password" minlength="6" required>
+      <div class="err" id="perr"></div>
+      <div class="row"><button class="btn primary" type="submit">บันทึก</button>
+      ${forced ? '' : '<button class="btn" type="button" onclick="history.back()">ยกเลิก</button>'}</div>
+    </form>
+  </div>`;
+  document.getElementById('pf').onsubmit = async e => {
+    e.preventDefault();
+    const p0 = val('p0'), p1 = val('p1'), p2 = val('p2'), err = document.getElementById('perr');
+    if (p1 !== p2) { err.textContent = 'รหัสผ่านใหม่ไม่ตรงกัน'; return; }
+    try {
+      await rpc('change_password', { p_token: S.token, p_old: p0, p_new: p1 });
+      S.user.must_change_pw = false; toast('เปลี่ยนรหัสผ่านแล้ว');
+      location.hash = '#/'; route();
+    } catch (x) { err.textContent = x.message; }
+  };
+}
+const val = id => document.getElementById(id).value;
+
+// ---------------------------------------------------------------- data
+async function loadData() {
+  const d = await rpc('get_data', { p_token: S.token });
+  S.user = d.user;
+  S.data = { stores: d.stores || [], staff: d.staff || [], evaluations: d.evaluations || [], training: d.training || [] };
+  buildIndex();
+}
+async function boot() {
+  try {
+    if (!S.form) S.form = await rpc('get_form', { p_token: S.token });
+    await loadData();
+  } catch (x) { if (S.token) toast(x.message, true); if (!S.token) return; renderLogin(); return; }
+  const tb = document.getElementById('topbar'); tb.classList.remove('hidden');
+  document.getElementById('whoName').textContent = `${S.user.full_name || S.user.username} · ${ROLE_TH[S.user.role]}`;
+  subscribeRealtime();
+  route();
+}
+
+let reloadTimer = null;
+function subscribeRealtime() {
+  if (S.channel) return;
+  S.channel = sb.channel('feed')
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'change_feed' }, () => {
+      clearTimeout(reloadTimer);
+      reloadTimer = setTimeout(async () => {
+        try { await loadData(); if (!/^#\/eval\//.test(location.hash)) route(true); } catch (_) {}
+      }, 1200);
+    })
+    .subscribe(st => document.getElementById('liveDot').classList.toggle('on', st === 'SUBSCRIBED'));
+}
+
+// ---------------------------------------------------------------- router
+function route(keepScroll) {
+  if (!S.token || !S.user) return renderLogin();
+  if (S.user.must_change_pw) return renderChangePw(true);
+  const y = window.scrollY;
+  const p = (location.hash.replace(/^#\/?/, '') || '').split('/').map(decodeURIComponent);
+  const [a, b, c, d] = p;
+  if (a === 'pw') renderChangePw(false);
+  else if (a === 'emp' && b) renderEmployee(b);
+  else if (a === 'eval' && b) renderEvalForm(b, +c, +d);
+  else if (a === 'ev' && b) renderEvalDetail(+b);
+  else if (S.user.role === 'admin') renderAdmin(a === 'admin' ? b : null);
+  else if (S.user.role === 'ac') renderAC(b);
+  else renderSM();
+  window.scrollTo(0, keepScroll ? y : 0);
+}
+window.addEventListener('hashchange', () => route());
+
+// ---------------------------------------------------------------- shared: employee list
+function filterBar(id, opts = {}) {
+  const f = S.ui[id] ||= { q: '', stage: 'all', allPos: false, store: '' };
+  const stageTabs = [['all', 'ทั้งหมด'], ['new', 'ยังไม่เริ่ม'], ['r1', 'กำลังประเมินรอบ 1'], ['r2', 'รอ/อยู่ในรอบ 2'], ['cert', 'Certified']];
+  return `
+  <div class="row" style="margin-bottom:8px">
+    <input class="i search" placeholder="ค้นหาชื่อ / รหัสพนักงาน" value="${esc(f.q)}" data-f="${id}" data-k="q">
+    ${opts.stores ? `<select class="i" style="max-width:320px" data-f="${id}" data-k="store"><option value="">ทุกร้าน</option>${opts.stores.map(s => `<option value="${esc(s.code)}" ${f.store === s.code ? 'selected' : ''}>${esc(s.store_name)}</option>`).join('')}</select>` : ''}
+    <label class="small row" style="gap:4px"><input type="checkbox" data-f="${id}" data-k="allPos" ${f.allPos ? 'checked' : ''}> แสดงทุกตำแหน่ง</label>
+  </div>
+  <div class="tabs">${stageTabs.map(([k, l]) => `<button class="tab ${f.stage === k ? 'on' : ''}" data-f="${id}" data-k="stage" data-v="${k}">${l}</button>`).join('')}</div>`;
+}
+function bindFilters(rerender) {
+  $app.querySelectorAll('[data-f]').forEach(el => {
+    const f = S.ui[el.dataset.f], k = el.dataset.k;
+    if (el.tagName === 'BUTTON') el.onclick = () => { f[k] = el.dataset.v; rerender(); };
+    else if (el.type === 'checkbox') el.onchange = () => { f[k] = el.checked; rerender(); };
+    else if (el.tagName === 'SELECT') el.onchange = () => { f[k] = el.value; rerender(); };
+    else el.oninput = () => { f[k] = el.value; clearTimeout(el._t); el._t = setTimeout(() => { rerender(); const n = $app.querySelector(`[data-f="${el.dataset.f}"][data-k="q"]`); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } }, 250); };
+  });
+}
+function applyFilter(list, id) {
+  const f = S.ui[id];
+  const q = f.q.trim().toLowerCase();
+  return list.filter(s => {
+    if (!f.allPos && !SERVICE_POSITIONS.includes(s.position) && !(idx.evByEmp[s.emp_id] || []).length) return false;
+    if (f.store && s.store_code !== f.store) return false;
+    if (q && !(`${s.full_name} ${s.emp_id}`.toLowerCase().includes(q))) return false;
+    if (f.stage !== 'all') {
+      const st = empStatus(s.emp_id);
+      if (f.stage === 'r2' ? st.key !== 'r2' : st.key !== f.stage) return false;
+    }
+    return true;
+  });
+}
+function empListHtml(list, showStore) {
+  if (!list.length) return `<div class="card center muted">ไม่พบพนักงาน</div>`;
+  const sorted = [...list].sort((a, b) => a.full_name.localeCompare(b.full_name, 'th'));
+  return sorted.map(s => {
+    const st = empStatus(s.emp_id);
+    return `<div class="emp" onclick="location.hash='#/emp/${encodeURIComponent(s.emp_id)}'">
+      <div>
+        <div class="nm">${esc(s.full_name)} ${s.active === false ? '<span class="chip none">ลาออก/ย้าย</span>' : ''}</div>
+        <div class="meta">${esc(s.emp_id)} · ${esc(s.position || '-')}${showStore ? ' · ' + esc(storeLabel(s.store_code)) : ''}</div>
+        <div style="margin-top:4px"><span class="chip ${st.chip}">${esc(st.stage)}</span>
+          ${idx.train[s.emp_id] ? `<span class="chip ${TRAIN_CHIP[idx.train[s.emp_id].status]}">${TRAIN_TH[idx.train[s.emp_id].status]}</span>` : ''}</div>
+      </div>
+      ${dotsHtml(st)}
+    </div>`;
+  }).join('');
+}
+function kpiHtml(list) {
+  const c = { new: 0, r1: 0, r2: 0, cert: 0 };
+  list.forEach(s => c[empStatus(s.emp_id).key]++);
+  return `<div class="kpis">
+    <div class="kpi"><div class="n">${list.length}</div><div class="l">พนักงาน</div></div>
+    <div class="kpi"><div class="n">${c.r1}</div><div class="l">กำลังประเมินรอบ 1</div></div>
+    <div class="kpi amber"><div class="n">${c.r2}</div><div class="l">รอ/อยู่ในรอบ 2 (AC)</div></div>
+    <div class="kpi green"><div class="n">${c.cert}</div><div class="l">Certified</div></div>
+  </div>`;
+}
+function flowHtml(on) {
+  const s = ['1. SM ประเมินรอบ 1 ครบ 7 Station', '2. AC ประเมินรอบ 2 (Peak Hour)', '3. Certified', '4. แอดมินเรียกอบรม TTT'];
+  return `<div class="steps">${s.map((x, i) => `<span class="${i === on ? 'on' : ''}">${x}</span>`).join('')}</div>`;
+}
+
+// ---------------------------------------------------------------- Store Manager
+function renderSM() {
+  const code = S.user.store_code;
+  const staff = S.data.staff.filter(s => s.store_code === code && (s.active || (idx.evByEmp[s.emp_id] || []).length));
+  const list = applyFilter(staff, (filterBar('sm'), 'sm'));
+  $app.innerHTML = `
+    <h1>${esc(storeLabel(code))}</h1>
+    <div class="muted small">Store Manager ประเมินรอบ 1 · เลือกพนักงาน → เลือก Station → ประเมิน</div>
+    ${flowHtml(0)}
+    <div style="height:12px"></div>
+    ${kpiHtml(staff.filter(s => SERVICE_POSITIONS.includes(s.position) || (idx.evByEmp[s.emp_id] || []).length))}
+    ${filterBar('sm')}
+    ${empListHtml(list)}`;
+  bindFilters(renderSM);
+}
+
+// ---------------------------------------------------------------- Area Coach
+function renderAC(tab) {
+  tab = tab || 'queue';
+  const codes = new Set(S.data.stores.map(s => s.code));
+  const staff = S.data.staff.filter(s => codes.has(s.store_code) && (s.active || (idx.evByEmp[s.emp_id] || []).length));
+  const stores = [...S.data.stores].filter(s => s.active).sort((a, b) => a.store_name.localeCompare(b.store_name));
+  let body;
+  if (tab === 'queue') {
+    const q = staff.filter(s => { const st = empStatus(s.emp_id); return st.r1All && !st.r2All; });
+    body = `<p class="muted small">พนักงานที่ผ่านรอบ 1 (Store Manager) ครบ 7 Station แล้ว รอ Area Coach ประเมินรอบ 2 ในกะจริง (แนะนำช่วง Peak Hour)</p>${empListHtml(q, true)}`;
+  } else if (tab === 'stores') {
+    body = `<div class="tbl-wrap"><table><thead><tr><th>ร้าน</th><th class="c">พนักงานบริการ</th><th class="c">เริ่มประเมิน</th><th class="c">รอรอบ 2</th><th class="c">Certified</th></tr></thead><tbody>
+      ${stores.map(s => {
+        const st = staff.filter(x => x.store_code === s.code && SERVICE_POSITIONS.includes(x.position));
+        const k = { r1: 0, r2: 0, cert: 0 }; st.forEach(x => { const t = empStatus(x.emp_id).key; if (k[t] !== undefined) k[t]++; });
+        return `<tr class="click" data-store="${esc(s.code)}"><td>${esc(s.store_name)}</td><td class="c">${st.length}</td><td class="c">${k.r1 + k.r2 + k.cert}</td><td class="c">${k.r2}</td><td class="c">${k.cert}</td></tr>`;
+      }).join('')}</tbody></table></div>`;
+  } else {
+    body = filterBar('ac', { stores }) + empListHtml(applyFilter(staff, 'ac'), true);
+  }
+  $app.innerHTML = `
+    <h1>Area Coach · ${esc(S.user.full_name || '')}</h1>
+    <div class="muted small">ดูแล ${stores.length} ร้าน</div>
+    ${flowHtml(1)}
+    <div style="height:12px"></div>
+    ${kpiHtml(staff.filter(s => SERVICE_POSITIONS.includes(s.position) || (idx.evByEmp[s.emp_id] || []).length))}
+    <div class="tabs">
+      ${[['queue', 'คิวรอประเมินรอบ 2'], ['stores', 'สรุปรายร้าน'], ['all', 'พนักงานทั้งหมด']].map(([k, l]) => `<a class="tab ${tab === k ? 'on' : ''}" href="#/ac/${k}">${l}</a>`).join('')}
+    </div>
+    ${body}`;
+  if (!stores.length) $app.insertAdjacentHTML('beforeend', `<div class="notice">ยังไม่พบร้านในความดูแล — ตรวจสอบว่าอีเมลของคุณ (${esc(S.user.email || 'ไม่มี')}) ตรงกับคอลัมน์ "e-mail AC" ในไฟล์ Organization Operations</div>`);
+  $app.querySelectorAll('tr[data-store]').forEach(tr => tr.onclick = () => { (S.ui.ac ||= { q: '', stage: 'all', allPos: false, store: '' }).store = tr.dataset.store; location.hash = '#/ac/all'; });
+  if (tab === 'all') bindFilters(() => renderAC('all'));
+}
+
+// ---------------------------------------------------------------- Employee page
+function canEval(emp, round) {
+  const r = S.user.role;
+  if (r === 'admin') return false;
+  if (!emp.active && emp.active !== undefined) return false;
+  if (r === 'sm') return round === 1 && emp.store_code === S.user.store_code;
+  if (r === 'ac') return round === 1 || empStatus(emp.emp_id).r1All;
+  return false;
+}
+function renderEmployee(id) {
+  const emp = empById(id);
+  if (!emp) { $app.innerHTML = `<div class="card center">ไม่พบพนักงาน <a href="#/">กลับหน้าแรก</a></div>`; return; }
+  const st = empStatus(id), store = idx.store[emp.store_code] || {};
+  const tr = idx.train[id];
+  const rows = stations().map(s => {
+    const m = stationMeta(s.station_no);
+    const cell = rd => { const e = st.latest[rd][s.station_no]; const n = st.count[rd][s.station_no] || 0;
+      return e ? `<td class="c">${e.score}</td><td class="c">${e.critical_yes}/${e.critical_total}</td><td class="c"><span class="chip ${e.passed ? 'pass' : 'fail'}">${e.passed ? 'ผ่าน' : 'ไม่ผ่าน'}</span>${n > 1 ? `<div class="small muted">ครั้งที่ ${n}</div>` : ''}</td>`
+               : `<td class="c muted">-</td><td class="c muted">-</td><td class="c"><span class="chip none">ยังไม่ประเมิน</span></td>`; };
+    return `<tr><td>${esc(s.name)}</td><td class="c">${m.max}</td><td class="c">${m.pass}</td>${cell(1)}${cell(2)}</tr>`;
+  }).join('');
+  const sum = rd => stations().reduce((a, s) => a + (st.latest[rd][s.station_no]?.score || 0), 0);
+  const maxAll = stations().reduce((a, s) => a + stationMeta(s.station_no).max, 0);
+
+  const stCards = stations().map(s => {
+    const btn = rd => {
+      const e = st.latest[rd][s.station_no];
+      if (!canEval(emp, rd)) return '';
+      if (rd === 1 && S.user.role === 'ac' && st.r1All) return '';
+      const label = e ? (e.passed ? `ประเมินรอบ ${rd} ใหม่` : `ประเมินซ้ำรอบ ${rd}`) : `ประเมินรอบ ${rd}`;
+      return `<a class="btn ${e && e.passed ? '' : 'primary'} sm" href="#/eval/${encodeURIComponent(id)}/${s.station_no}/${rd}">${label}</a>`;
+    };
+    const lab = rd => { const e = st.latest[rd][s.station_no]; return e ? `<span class="chip ${e.passed ? 'pass' : 'fail'}">R${rd} ${e.passed ? 'ผ่าน' : 'ไม่ผ่าน'} ${e.score}/${e.max_score}</span>` : `<span class="chip none">R${rd} -</span>`; };
+    return `<div class="st-card"><div class="t">${esc(s.name)}</div><div class="small muted">${esc(s.subtitle || '')}</div>
+      <div class="rr">${lab(1)} ${btn(1)}</div><div class="rr">${lab(2)} ${btn(2)}</div></div>`;
+  }).join('');
+
+  const hist = [...st.evs].reverse().map(e => `<tr class="click" onclick="location.hash='#/ev/${e.id}'">
+    <td class="nowrap">${fmtDT(e.created_at)}</td><td>${esc(stations().find(s => s.station_no === e.station_no)?.name)}</td>
+    <td class="c">${e.round}</td><td class="c">${e.attempt_no}</td><td class="c">${e.score}/${e.max_score}</td>
+    <td class="c"><span class="chip ${e.passed ? 'pass' : 'fail'}">${e.passed ? 'ผ่าน' : 'ไม่ผ่าน'}</span></td><td>${esc(e.evaluator_name)}</td></tr>`).join('');
+
+  const certText = st.r1All && st.r2All ? '<span class="result-big pass">CERTIFIED ✓</span><div>ผ่านครบ 7 Station ทั้ง 2 รอบ → เข้า TTT ที่ออฟฟิศ</div>'
+    : st.r1All ? '<span class="chip wait">ผ่านรอบ 1 ครบแล้ว · รอ Area Coach ประเมินรอบ 2</span>'
+    : `<span class="chip none">ยังประเมินไม่ครบ · รอบ 1 ผ่าน ${st.pass1}/${stations().length}</span>`;
+
+  $app.innerHTML = `
+  <div class="row space noprint"><a href="#/" class="btn sm">← กลับ</a><button class="btn sm" onclick="window.print()">พิมพ์ / PDF</button></div>
+  <div class="card" style="margin-top:10px">
+    <h1>${esc(emp.full_name)}</h1>
+    <div class="info-grid" style="margin-top:8px">
+      <div><span>รหัสพนักงาน</span>${esc(emp.emp_id)}</div>
+      <div><span>ตำแหน่งปัจจุบัน</span>${esc(emp.position || '-')}</div>
+      <div><span>สาขา</span>${esc(storeLabel(emp.store_code))}</div>
+      <div><span>Area Coach</span>${esc(store.ac_name || '-')}</div>
+      <div><span>อายุงาน (เดือน)</span>${monthsOfService(emp.hire_date)}</div>
+      <div><span>อบรม TTT</span>${tr ? `<span class="chip ${TRAIN_CHIP[tr.status]}">${TRAIN_TH[tr.status]}</span>${tr.session_date ? ' ' + fmtDate(tr.session_date) : ''}` : '-'}</div>
+    </div>
+    <div style="margin-top:12px">${certText}</div>
+  </div>
+
+  <h2>Station</h2>
+  <div class="grid g2 noprint" style="margin-bottom:16px">${stCards}</div>
+
+  <h2>สรุปผล Certify Service by Job Station</h2>
+  <div class="tbl-wrap" style="margin-bottom:16px"><table>
+    <thead><tr><th rowspan="2">Station</th><th class="c" rowspan="2">เต็ม</th><th class="c" rowspan="2">ผ่าน ≥</th><th class="c" colspan="3">รอบ 1 Store Manager</th><th class="c" colspan="3">รอบ 2 Area Coach</th></tr>
+    <tr><th class="c">คะแนน</th><th class="c">★</th><th class="c">ผล</th><th class="c">คะแนน</th><th class="c">★</th><th class="c">ผล</th></tr></thead>
+    <tbody>${rows}<tr><th>รวม</th><th class="c">${maxAll}</th><th></th><th class="c">${sum(1)}</th><th></th><th class="c">${st.pass1}/7 ผ่าน</th><th class="c">${sum(2)}</th><th></th><th class="c">${st.pass2}/7 ผ่าน</th></tr></tbody>
+  </table></div>
+
+  <h2>ประวัติการประเมินทั้งหมด (${st.evs.length})</h2>
+  ${st.evs.length ? `<div class="tbl-wrap"><table><thead><tr><th>วันที่</th><th>Station</th><th class="c">รอบ</th><th class="c">ครั้งที่</th><th class="c">คะแนน</th><th class="c">ผล</th><th>ผู้ประเมิน</th></tr></thead><tbody>${hist}</tbody></table></div>` : '<div class="card muted center">ยังไม่มีการประเมิน</div>'}`;
+}
+
+// ---------------------------------------------------------------- Evaluation form
+function renderEvalForm(id, stNo, round) {
+  const emp = empById(id), station = stations().find(s => s.station_no === stNo);
+  if (!emp || !station || ![1, 2].includes(round)) { location.hash = '#/'; return; }
+  if (!canEval(emp, round)) { $app.innerHTML = `<div class="card center">คุณไม่มีสิทธิ์ประเมินรอบนี้ <a href="#/emp/${encodeURIComponent(id)}">กลับ</a></div>`; return; }
+  const key = `${id}|${stNo}|${round}`;
+  const ans = S.draft[key] ||= { answers: {}, note: '' };
+  const items = itemsOf(stNo), meta = stationMeta(stNo);
+  const prev = empStatus(id).latest[round][stNo];
+
+  const itemHtml = it => {
+    const a = ans.answers[it.code];
+    return `<div class="item ${a ? '' : 'todo'}" data-code="${esc(it.code)}">
+      <div class="code">${esc(it.code)}</div>
+      <div><div class="txt">${esc(it.text)}${it.critical ? '<span class="crit">★ Critical</span>' : ''}</div><div class="src">ที่มา: ${esc(it.source || '-')}</div></div>
+      <div class="ans">
+        <button type="button" class="seg y ${a === 'Y' ? 'on' : ''}" data-v="Y">Yes</button>
+        <button type="button" class="seg n ${a === 'N' ? 'on' : ''}" data-v="N">No</button>
+        ${it.na_allowed ? `<button type="button" class="seg na ${a === 'NA' ? 'on' : ''}" data-v="NA" title="ไม่เกี่ยวกับเพศของพนักงาน (นับเป็นผ่าน)">N/A</button>` : ''}
+      </div></div>`;
+  };
+
+  $app.innerHTML = `
+  <div class="row space"><a href="#/emp/${encodeURIComponent(id)}" class="btn sm">← กลับ</a><span class="chip ${round === 1 ? 'info' : 'wait'}">รอบ ${round} · ${round === 1 ? 'Store Manager' : 'Area Coach'}</span></div>
+  <div class="card" style="margin-top:10px">
+    <div class="small muted">แบบประเมิน Station</div>
+    <h1>${esc(station.name)}</h1>
+    <div class="muted small">${esc(station.subtitle || '')}</div>
+    <div class="info-grid" style="margin-top:10px">
+      <div><span>พนักงาน</span>${esc(emp.full_name)}</div>
+      <div><span>รหัส / ตำแหน่ง</span>${esc(emp.emp_id)} · ${esc(emp.position || '-')}</div>
+      <div><span>สาขา</span>${esc(storeLabel(emp.store_code))}</div>
+      <div><span>ผู้ประเมิน</span>${esc(S.user.full_name || S.user.username)}</div>
+    </div>
+    ${prev ? `<div class="notice" style="margin-top:10px">ครั้งก่อน (${fmtDT(prev.created_at)}): ${prev.passed ? 'ผ่าน' : 'ไม่ผ่าน'} ${prev.score}/${prev.max_score} — ผลครั้งนี้จะบันทึกเป็นครั้งใหม่ ประวัติเดิมยังเก็บไว้</div>` : ''}
+    <div class="small muted" style="margin-top:10px">Yes = 2 คะแนน · No = 0 · ข้อ ★ ต้อง Yes ทุกข้อ · ผ่านเมื่อ ★ ครบ และคะแนน ≥ ${meta.pass}/${meta.max} (90%)</div>
+  </div>
+  <div class="card" id="items">${items.map(itemHtml).join('')}</div>
+  <div class="card">
+    <label class="f" style="margin-top:0">ข้อสังเกต / สิ่งที่ต้อง OJT</label>
+    <textarea class="i" id="note" placeholder="เช่น ต้องฝึกการแจ้งเวลารอ…">${esc(ans.note)}</textarea>
+  </div>
+  <div class="sticky-foot">
+    <div class="score" id="live"></div>
+    <button class="btn primary" id="submitEv">บันทึกผลประเมิน</button>
+  </div>`;
+
+  const live = () => {
+    let sc = 0, cy = 0, done = 0;
+    for (const it of items) { const a = ans.answers[it.code]; if (a) done++; if (a === 'Y' || a === 'NA') sc += 2; if (it.critical && a === 'Y') cy++; }
+    const full = done === items.length, pass = full && cy === meta.crit && sc >= meta.pass;
+    document.getElementById('live').innerHTML = `ตอบแล้ว ${done}/${items.length} · คะแนน <b>${sc}</b>/${meta.max} (ผ่าน ≥ ${meta.pass}) · <span class="star">★</span> ${cy}/${meta.crit}
+      ${full ? `<span class="chip ${pass ? 'pass' : 'fail'}">${pass ? 'ผ่าน' : 'ไม่ผ่าน'}</span>` : '<span class="chip none">ยังไม่ครบ</span>'}`;
+  };
+  live();
+  document.getElementById('items').onclick = e => {
+    const b = e.target.closest('.seg'); if (!b) return;
+    const row = b.closest('.item'); ans.answers[row.dataset.code] = b.dataset.v;
+    row.classList.remove('todo'); row.querySelectorAll('.seg').forEach(x => x.classList.toggle('on', x === b)); live();
+  };
+  document.getElementById('note').oninput = e => ans.note = e.target.value;
+  document.getElementById('submitEv').onclick = async ev => {
+    const miss = items.filter(it => !ans.answers[it.code]);
+    if (miss.length) { toast(`ยังไม่ได้ตอบข้อ ${miss.map(m => m.code).join(', ')}`, true); document.querySelector(`.item[data-code="${miss[0].code}"]`).scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
+    if (!confirm(`ยืนยันบันทึกผล ${station.name} รอบ ${round} ของ ${emp.full_name}?`)) return;
+    ev.target.disabled = true;
+    try {
+      const r = await rpc('submit_evaluation', { p_token: S.token, p_emp_id: id, p_station: stNo, p_round: round, p_answers: ans.answers, p_note: ans.note });
+      delete S.draft[key];
+      S.data.evaluations.push(r); buildIndex();
+      if (r.passed && round === 2 && empStatus(id).r2All && !idx.train[id]) S.data.training.push({ emp_id: id, status: 'waiting' }), buildIndex();
+      showResult(r, emp, station);
+    } catch (x) { toast(x.message, true); ev.target.disabled = false; }
+  };
+}
+function showResult(r, emp, station) {
+  const st = empStatus(emp.emp_id);
+  const next = stations().find(s => s.station_no > r.station_no && !st.latest[r.round][s.station_no])
+            || stations().find(s => !st.latest[r.round][s.station_no]);
+  $app.innerHTML = `
+  <div class="card center">
+    <div class="muted">${esc(station.name)} · รอบ ${r.round} · ครั้งที่ ${r.attempt_no}</div>
+    <div class="result-big ${r.passed ? 'pass' : 'fail'}">${r.passed ? 'ผ่าน ✓' : 'ไม่ผ่าน'}</div>
+    <div>คะแนน ${r.score}/${r.max_score} (ต้อง ≥ ${r.pass_score}) · ★ ${r.critical_yes}/${r.critical_total}</div>
+    ${r.passed ? '' : '<p class="muted">ให้ OJT Station นี้ใหม่ แล้วประเมินซ้ำได้ (ระบบเก็บผลครั้งนี้ไว้ในประวัติ)</p>'}
+    ${st.r1All && st.r2All ? '<p class="result-big pass">🎉 CERTIFIED · ผ่านครบ 7 Station ทั้ง 2 รอบ</p>' : st.r1All && r.round === 1 ? '<p class="chip wait">ผ่านรอบ 1 ครบ 7 Station แล้ว → ส่งต่อ Area Coach ประเมินรอบ 2</p>' : ''}
+    <div class="row" style="justify-content:center;margin-top:14px">
+      ${next && canEval(emp, r.round) ? `<a class="btn primary" href="#/eval/${encodeURIComponent(emp.emp_id)}/${next.station_no}/${r.round}">ประเมินต่อ: ${esc(next.name)}</a>` : ''}
+      <a class="btn" href="#/emp/${encodeURIComponent(emp.emp_id)}">ดูสรุปผลพนักงาน</a>
+      <a class="btn" href="#/">หน้าแรก</a>
+    </div>
+  </div>`;
+  window.scrollTo(0, 0);
+}
+function renderEvalDetail(evId) {
+  const e = S.data.evaluations.find(x => x.id === evId);
+  if (!e) { $app.innerHTML = `<div class="card center">ไม่พบข้อมูล <a href="#/">กลับ</a></div>`; return; }
+  const station = stations().find(s => s.station_no === e.station_no);
+  const lab = { Y: ['Yes', 'y'], N: ['No', 'n'], NA: ['N/A', 'na'] };
+  $app.innerHTML = `
+  <div class="row space noprint"><a href="#/emp/${encodeURIComponent(e.emp_id)}" class="btn sm">← กลับ</a><button class="btn sm" onclick="window.print()">พิมพ์ / PDF</button></div>
+  <div class="card" style="margin-top:10px">
+    <div class="small muted">ผลประเมิน · รอบ ${e.round} · ครั้งที่ ${e.attempt_no}</div>
+    <h1>${esc(station?.name)}</h1>
+    <div class="info-grid" style="margin-top:8px">
+      <div><span>พนักงาน</span>${esc(e.emp_name)} (${esc(e.emp_id)})</div>
+      <div><span>สาขา</span>${esc(storeLabel(e.store_code))}</div>
+      <div><span>ผู้ประเมิน</span>${esc(e.evaluator_name)} · ${ROLE_TH[e.evaluator_role] || ''}</div>
+      <div><span>วันที่</span>${fmtDT(e.created_at)}</div>
+    </div>
+    <div class="result-big ${e.passed ? 'pass' : 'fail'}">${e.passed ? 'ผ่าน' : 'ไม่ผ่าน'} · ${e.score}/${e.max_score}</div>
+    <div class="small">ต้อง ≥ ${e.pass_score} · ★ ${e.critical_yes}/${e.critical_total}</div>
+  </div>
+  <div class="card">${itemsOf(e.station_no).map(it => { const a = e.answers[it.code]; const l = lab[a] || ['-', '']; return `
+    <div class="item"><div class="code">${esc(it.code)}</div><div><div class="txt">${esc(it.text)}${it.critical ? '<span class="crit">★</span>' : ''}</div></div>
+    <div class="ans ro"><span class="seg ${l[1]} on">${l[0]}</span></div></div>`; }).join('')}</div>
+  ${e.note ? `<div class="card"><b>ข้อสังเกต / สิ่งที่ต้อง OJT</b><p style="white-space:pre-wrap;margin:6px 0 0">${esc(e.note)}</p></div>` : ''}`;
+}
+
+// ---------------------------------------------------------------- Admin
+function renderAdmin(tab) {
+  tab = tab || 'overview';
+  const tabs = [['overview', 'ภาพรวม'], ['cert', 'Certified & อบรม TTT'], ['staff', 'พนักงาน'], ['history', 'ประวัติการประเมิน'], ['import', 'นำเข้าข้อมูล'], ['users', 'ผู้ใช้']];
+  $app.innerHTML = `<h1>แอดมิน</h1>${flowHtml(3)}
+    <div class="tabs" style="margin-top:12px">${tabs.map(([k, l]) => `<a class="tab ${tab === k ? 'on' : ''}" href="#/admin/${k}">${l}</a>`).join('')}</div>
+    <div id="adm"></div>`;
+  const el = document.getElementById('adm');
+  ({ overview: admOverview, cert: admCert, staff: admStaff, history: admHistory, import: admImport, users: admUsers }[tab] || admOverview)(el);
+}
+const serviceStaff = () => S.data.staff.filter(s => (s.active && SERVICE_POSITIONS.includes(s.position)) || (idx.evByEmp[s.emp_id] || []).length);
+
+function admOverview(el) {
+  const staff = serviceStaff();
+  const k = { new: 0, r1: 0, r2: 0, cert: 0 }; staff.forEach(s => k[empStatus(s.emp_id).key]++);
+  const trained = S.data.training.filter(t => t.status === 'trained').length;
+  const acs = {};
+  for (const s of S.data.stores.filter(x => x.active)) {
+    const a = acs[s.ac_name || '(ไม่ระบุ AC)'] ||= { stores: 0, staff: 0, started: 0, r2: 0, cert: 0 };
+    a.stores++;
+  }
+  for (const s of staff) {
+    const st = idx.store[s.store_code]; const a = acs[st?.ac_name || '(ไม่ระบุ AC)'] ||= { stores: 0, staff: 0, started: 0, r2: 0, cert: 0 };
+    const key = empStatus(s.emp_id).key; a.staff++; if (key !== 'new') a.started++; if (key === 'r2') a.r2++; if (key === 'cert') a.cert++;
+  }
+  el.innerHTML = `
+  <div class="kpis">
+    <div class="kpi"><div class="n">${S.data.stores.filter(s => s.active).length}</div><div class="l">ร้าน</div></div>
+    <div class="kpi"><div class="n">${staff.length}</div><div class="l">พนักงานบริการ</div></div>
+    <div class="kpi"><div class="n">${k.r1}</div><div class="l">กำลังประเมินรอบ 1</div></div>
+    <div class="kpi amber"><div class="n">${k.r2}</div><div class="l">รอ/อยู่ในรอบ 2</div></div>
+    <div class="kpi green"><div class="n">${k.cert}</div><div class="l">Certified</div></div>
+    <div class="kpi red"><div class="n">${trained}</div><div class="l">อบรม TTT แล้ว</div></div>
+  </div>
+  <h3>แยกตาม Area Coach</h3>
+  <div class="tbl-wrap"><table><thead><tr><th>Area Coach</th><th class="c">ร้าน</th><th class="c">พนักงานบริการ</th><th class="c">เริ่มประเมิน</th><th class="c">รอรอบ 2</th><th class="c">Certified</th></tr></thead>
+  <tbody>${Object.entries(acs).sort().map(([n, a]) => `<tr><td>${esc(n)}</td><td class="c">${a.stores}</td><td class="c">${a.staff}</td><td class="c">${a.started}</td><td class="c">${a.r2}</td><td class="c">${a.cert}</td></tr>`).join('')}</tbody></table></div>
+  ${!S.data.stores.length ? '<div class="notice" style="margin-top:12px">ยังไม่มีข้อมูล — ไปที่แท็บ "นำเข้าข้อมูล" แล้วนำเข้าไฟล์ร้าน, Area Coach และพนักงาน</div>' : ''}`;
+}
+
+function admCert(el) {
+  const f = S.ui.cert ||= { status: 'all', sel: new Set() };
+  const list = S.data.staff.concat(Object.keys(idx.evByEmp).filter(id => !idx.staff[id]).map(empById))
+    .filter(s => { const st = empStatus(s.emp_id); return st.r1All && st.r2All; })
+    .filter(s => f.status === 'all' || (idx.train[s.emp_id]?.status || 'waiting') === f.status)
+    .sort((a, b) => storeLabel(a.store_code).localeCompare(storeLabel(b.store_code)));
+  const certDate = id => { const evs = empStatus(id).evs.filter(e => e.round === 2 && e.passed); return evs.length ? evs[evs.length - 1].created_at : null; };
+  el.innerHTML = `
+  <p class="muted small">รายชื่อผู้ผ่านครบ 7 Station ทั้ง 2 รอบ — เลือกรายชื่อแล้วเปลี่ยนสถานะการเรียกอบรม TTT ที่ออฟฟิศ</p>
+  <div class="tabs">${[['all', 'ทั้งหมด'], ...Object.entries(TRAIN_TH)].map(([k, l]) => `<button class="tab ${f.status === k ? 'on' : ''}" data-s="${k}">${l}</button>`).join('')}</div>
+  <div class="card row">
+    <select class="i" id="tStatus" style="max-width:200px">${Object.entries(TRAIN_TH).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select>
+    <input class="i" type="date" id="tDate" style="max-width:180px" title="วันที่อบรม">
+    <input class="i" id="tNote" placeholder="หมายเหตุ (เช่น รุ่น/ห้อง)" style="max-width:240px">
+    <button class="btn primary" id="tApply">อัปเดตที่เลือก (<span id="selN">0</span>)</button>
+    <button class="btn" id="tExport">ส่งออก Excel</button>
+  </div>
+  <div class="tbl-wrap"><table><thead><tr><th class="c"><input type="checkbox" id="selAll"></th><th>พนักงาน</th><th>ตำแหน่ง</th><th>สาขา</th><th>Area Coach</th><th>Certified เมื่อ</th><th>สถานะอบรม</th><th>วันที่อบรม</th><th>หมายเหตุ</th></tr></thead><tbody>
+  ${list.map(s => { const t = idx.train[s.emp_id] || { status: 'waiting' }; return `<tr>
+    <td class="c"><input type="checkbox" class="sel" value="${esc(s.emp_id)}" ${f.sel.has(s.emp_id) ? 'checked' : ''}></td>
+    <td><a href="#/emp/${encodeURIComponent(s.emp_id)}">${esc(s.full_name)}</a><div class="small muted">${esc(s.emp_id)}</div></td>
+    <td>${esc(s.position || '')}</td><td>${esc(storeLabel(s.store_code))}</td><td>${esc(idx.store[s.store_code]?.ac_name || '')}</td>
+    <td class="nowrap">${fmtDate(certDate(s.emp_id))}</td>
+    <td><span class="chip ${TRAIN_CHIP[t.status]}">${TRAIN_TH[t.status]}</span></td><td class="nowrap">${fmtDate(t.session_date)}</td><td>${esc(t.note || '')}</td></tr>`; }).join('') || '<tr><td colspan="9" class="center muted">ยังไม่มีผู้ผ่าน Certified</td></tr>'}
+  </tbody></table></div>`;
+  const upd = () => document.getElementById('selN').textContent = f.sel.size; upd();
+  el.querySelectorAll('[data-s]').forEach(b => b.onclick = () => { f.status = b.dataset.s; admCert(el); });
+  el.querySelectorAll('.sel').forEach(c => c.onchange = () => { c.checked ? f.sel.add(c.value) : f.sel.delete(c.value); upd(); });
+  document.getElementById('selAll').onchange = e => { el.querySelectorAll('.sel').forEach(c => { c.checked = e.target.checked; c.checked ? f.sel.add(c.value) : f.sel.delete(c.value); }); upd(); };
+  document.getElementById('tApply').onclick = async () => {
+    if (!f.sel.size) return toast('กรุณาเลือกรายชื่อ', true);
+    try {
+      await rpc('admin_set_training', { p_token: S.token, p_emp_ids: [...f.sel], p_status: val('tStatus'), p_date: val('tDate') || null, p_note: val('tNote') || null });
+      f.sel.clear(); await loadData(); toast('อัปเดตแล้ว'); admCert(el);
+    } catch (x) { toast(x.message, true); }
+  };
+  document.getElementById('tExport').onclick = () => exportXlsx('Certified_TTT', list.map(s => {
+    const t = idx.train[s.emp_id] || { status: 'waiting' };
+    return { 'รหัสพนักงาน': s.emp_id, 'ชื่อ-นามสกุล': s.full_name, 'ตำแหน่ง': s.position, 'สาขา': storeLabel(s.store_code), 'Area Coach': idx.store[s.store_code]?.ac_name || '',
+      'Certified เมื่อ': ymd(certDate(s.emp_id)), 'สถานะอบรม': TRAIN_TH[t.status], 'วันที่อบรม': t.session_date || '', 'หมายเหตุ': t.note || '' };
+  }));
+}
+
+function admStaff(el) {
+  const stores = [...S.data.stores].filter(s => s.active).sort((a, b) => a.store_name.localeCompare(b.store_name));
+  const draw = () => {
+    el.innerHTML = filterBar('adm', { stores }) + `<div class="row" style="margin-bottom:8px"><button class="btn sm" id="exSum">ส่งออกสรุปรายคน (Excel)</button></div><div id="lst"></div>`;
+    const list = applyFilter(S.data.staff, 'adm');
+    document.getElementById('lst').innerHTML = (list.length > 300 ? `<p class="small muted">แสดง 300 จาก ${list.length} คน — ใช้ตัวกรองเพื่อค้นหา</p>` : '') + empListHtml(list.slice(0, 300), true);
+    bindFilters(draw);
+    document.getElementById('exSum').onclick = () => exportXlsx('Summary_by_employee', list.map(s => {
+      const st = empStatus(s.emp_id); const o = { 'รหัสพนักงาน': s.emp_id, 'ชื่อ-นามสกุล': s.full_name, 'ตำแหน่ง': s.position, 'สาขา': storeLabel(s.store_code), 'Area Coach': idx.store[s.store_code]?.ac_name || '', 'สถานะ': st.stage };
+      for (const x of stations()) { const a = st.latest[1][x.station_no], b = st.latest[2][x.station_no];
+        o[`S${x.station_no} R1`] = a ? `${a.passed ? 'ผ่าน' : 'ไม่ผ่าน'} ${a.score}` : ''; o[`S${x.station_no} R2`] = b ? `${b.passed ? 'ผ่าน' : 'ไม่ผ่าน'} ${b.score}` : ''; }
+      return o;
+    }));
+  };
+  draw();
+}
+
+function admHistory(el) {
+  const f = S.ui.hist ||= { round: '', station: '', result: '', q: '' };
+  const draw = () => {
+    const q = f.q.trim().toLowerCase();
+    const list = [...S.data.evaluations].reverse().filter(e =>
+      (!f.round || e.round === +f.round) && (!f.station || e.station_no === +f.station) &&
+      (!f.result || String(e.passed) === f.result) &&
+      (!q || `${e.emp_name} ${e.emp_id} ${storeLabel(e.store_code)} ${e.evaluator_name}`.toLowerCase().includes(q)));
+    el.innerHTML = `
+    <div class="row" style="margin-bottom:10px">
+      <input class="i search" id="hq" placeholder="ค้นหา ชื่อ / รหัส / สาขา / ผู้ประเมิน" value="${esc(f.q)}">
+      <select class="i" id="hr" style="max-width:130px"><option value="">ทุกรอบ</option><option value="1">รอบ 1</option><option value="2">รอบ 2</option></select>
+      <select class="i" id="hs" style="max-width:200px"><option value="">ทุก Station</option>${stations().map(s => `<option value="${s.station_no}">${esc(s.name)}</option>`).join('')}</select>
+      <select class="i" id="hp" style="max-width:130px"><option value="">ทุกผล</option><option value="true">ผ่าน</option><option value="false">ไม่ผ่าน</option></select>
+      <button class="btn" id="hx">ส่งออก Excel (${list.length})</button>
+    </div>
+    <div class="tbl-wrap"><table><thead><tr><th>วันที่</th><th>พนักงาน</th><th>สาขา</th><th>Station</th><th class="c">รอบ</th><th class="c">ครั้งที่</th><th class="c">คะแนน</th><th class="c">ผล</th><th>ผู้ประเมิน</th></tr></thead><tbody>
+    ${list.slice(0, 500).map(e => `<tr class="click" onclick="location.hash='#/ev/${e.id}'"><td class="nowrap">${fmtDT(e.created_at)}</td><td>${esc(e.emp_name)}<div class="small muted">${esc(e.emp_id)}</div></td><td>${esc(storeLabel(e.store_code))}</td>
+      <td>${esc(stations().find(s => s.station_no === e.station_no)?.name)}</td><td class="c">${e.round}</td><td class="c">${e.attempt_no}</td><td class="c">${e.score}/${e.max_score}</td>
+      <td class="c"><span class="chip ${e.passed ? 'pass' : 'fail'}">${e.passed ? 'ผ่าน' : 'ไม่ผ่าน'}</span></td><td>${esc(e.evaluator_name)}</td></tr>`).join('') || '<tr><td colspan="9" class="center muted">ไม่มีข้อมูล</td></tr>'}
+    </tbody></table></div>${list.length > 500 ? `<p class="small muted">แสดง 500 จาก ${list.length} รายการ (ส่งออก Excel เพื่อดูทั้งหมด)</p>` : ''}`;
+    document.getElementById('hr').value = f.round; document.getElementById('hs').value = f.station; document.getElementById('hp').value = f.result;
+    ['hr', 'hs', 'hp'].forEach((id, i) => document.getElementById(id).onchange = e => { f[['round', 'station', 'result'][i]] = e.target.value; draw(); });
+    const hq = document.getElementById('hq'); hq.oninput = () => { f.q = hq.value; clearTimeout(hq._t); hq._t = setTimeout(() => { draw(); const n = document.getElementById('hq'); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }, 300); };
+    document.getElementById('hx').onclick = () => exportXlsx('Evaluation_history', list.map(e => {
+      const o = { 'วันที่': fmtDT(e.created_at), 'รหัสพนักงาน': e.emp_id, 'ชื่อ': e.emp_name, 'ตำแหน่ง': e.emp_position, 'สาขา': storeLabel(e.store_code), 'Area Coach': idx.store[e.store_code]?.ac_name || '',
+        'Station': stations().find(s => s.station_no === e.station_no)?.name, 'รอบ': e.round, 'ครั้งที่': e.attempt_no, 'คะแนน': e.score, 'เต็ม': e.max_score, 'เกณฑ์': e.pass_score,
+        '★ Yes': `${e.critical_yes}/${e.critical_total}`, 'ผล': e.passed ? 'ผ่าน' : 'ไม่ผ่าน', 'ผู้ประเมิน': e.evaluator_name, 'ข้อสังเกต': e.note || '' };
+      for (const [k, v] of Object.entries(e.answers)) o['ข้อ ' + k] = v;
+      return o;
+    }));
+  };
+  draw();
+}
+
+function exportXlsx(name, rows) {
+  if (!rows.length) return toast('ไม่มีข้อมูลให้ส่งออก', true);
+  const ws = XLSX.utils.json_to_sheet(rows), wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Data');
+  XLSX.writeFile(wb, `${name}_${ymd(new Date())}.xlsx`);
+}
+
+// ---------------------------------------------------------------- Admin: import
+function admImport(el) {
+  el.innerHTML = `
+  <div class="notice" style="margin-bottom:14px">ลำดับแนะนำ: ① ไฟล์ร้าน (Organization Operations) → ② ไฟล์ Area Coach (Operations Bonchon) → ③ ไฟล์พนักงาน (BC Staff Active) · อัปเดตได้ทุกเดือน ข้อมูลการประเมินเดิมไม่หาย</div>
+  ${impCard('org', '① ร้าน — Organization Operations (อัปเดตทุกเดือน)', 'ไฟล์ เช่น "12. 2026 Organization Operations_1Dec2026.xlsx" ระบบจะหาชีทที่มีคอลัมน์ Code / STORE / AC / e-mail AC เอง (ไฟล์ใหญ่อาจใช้เวลา 10–30 วินาที)')}
+  ${impCard('ac', '② Area Coach — Operations Bonchon', 'ไฟล์รายชื่อ Area Coach (คอลัมน์ Employee ID, Worker, Email - Primary Work, Business Title) · ใช้อีเมลจับคู่กับคอลัมน์ "e-mail AC" ของร้าน · เข้าระบบด้วย รหัสพนักงาน / รหัสผ่าน = รหัสพนักงาน')}
+  ${impCard('staff', '③ พนักงาน — BC Staff Active', 'ไฟล์ "BC Staff Active as of ….xlsx" · สร้างบัญชี Store Manager อัตโนมัติ (ร้านที่ไม่มี Store Manager ใช้ Assistant Store Manager แทน) · เข้าระบบด้วย รหัสพนักงาน / รหัสผ่าน Welcome1 · ระบบส่งขึ้นเฉพาะ ชื่อ/รหัส/ตำแหน่ง/สาขา/วันเริ่มงาน')}`;
+  for (const k of ['org', 'ac', 'staff']) document.getElementById('file_' + k).onchange = e => handleFile(k, e.target.files[0]);
+}
+function impCard(k, title, desc) {
+  return `<div class="card"><h3>${title}</h3><p class="small muted" style="margin-top:0">${desc}</p>
+    <input type="file" id="file_${k}" accept=".xlsx,.xls,.csv"><div id="prev_${k}" style="margin-top:10px"></div></div>`;
+}
+const norm = v => String(v ?? '').replace(/\s+/g, ' ').trim();
+function findHeader(rows, must) {
+  for (let i = 0; i < Math.min(rows.length, 40); i++) {
+    const r = (rows[i] || []).map(x => norm(x).toLowerCase());
+    if (must.every(m => r.includes(m.toLowerCase()))) {
+      const col = name => r.indexOf(name.toLowerCase());
+      return { i, col };
+    }
+  }
+  return null;
+}
+async function readWorkbook(file, pickSheet) {
+  const buf = await file.arrayBuffer();
+  const names = XLSX.read(buf, { type: 'array', bookSheets: true }).SheetNames;
+  const order = pickSheet ? [...names].sort((a, b) => pickSheet(b) - pickSheet(a)) : names;
+  return { buf, order };
+}
+async function handleFile(kind, file) {
+  const box = document.getElementById('prev_' + kind);
+  if (!file) return;
+  box.innerHTML = '<span class="muted">กำลังอ่านไฟล์…</span>';
+  await new Promise(r => setTimeout(r, 30));
+  try {
+    let rows = [], cols, preview;
+    if (kind === 'org') {
+      const { buf, order } = await readWorkbook(file, n => /data/i.test(n) ? 1 : 0);
+      for (const sn of order) {
+        const ws = XLSX.read(buf, { type: 'array', sheets: sn, cellDates: true }).Sheets[sn];
+        const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null });
+        const h = findHeader(aoa, ['Code', 'STORE', 'AC']);
+        if (!h) continue;
+        const c = { code: h.col('code'), oracle: h.col('oracle code'), store: h.col('store'), type: h.col('type'), eqfr: h.col('eq/fr'), ac: h.col('ac'), om: h.col('om'),
+          region: h.col('region'), zone: h.col('zone'), prov: h.col('province'), th: h.col('name-thai'), acmail: h.col('e-mail ac') };
+        for (const r of aoa.slice(h.i + 1)) {
+          const code = norm(r[c.code]), store = norm(r[c.store]);
+          if (!/^\d+$/.test(code) || !store) continue;
+          rows.push({ code, oracle_code: norm(r[c.oracle]), store_name: store, store_type: norm(r[c.type]), eq_fr: norm(r[c.eqfr]), ac_name: norm(r[c.ac]),
+            om_name: norm(r[c.om]), region: norm(r[c.region]), zone: norm(r[c.zone]), province: norm(r[c.prov]), name_th: norm(r[c.th]), ac_email: norm(r[c.acmail]).toLowerCase() });
+        }
+        if (rows.length) break;
+      }
+      cols = ['code', 'store_name', 'ac_name', 'ac_email', 'region'];
+      preview = 'ร้าน';
+    } else {
+      const { buf, order } = await readWorkbook(file);
+      const ws = XLSX.read(buf, { type: 'array', sheets: order[0], cellDates: true }).Sheets[order[0]];
+      const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null });
+      if (kind === 'ac') {
+        const h = findHeader(aoa, ['Employee ID', 'Worker']);
+        if (!h) throw new Error('ไม่พบหัวคอลัมน์ "Employee ID" และ "Worker"');
+        const mail = h.col('email - primary work'), title = h.col('business title');
+        for (const r of aoa.slice(h.i + 1)) {
+          const id = norm(r[h.col('employee id')]); if (!id) continue;
+          rows.push({ emp_id: id, full_name: norm(r[h.col('worker')]), email: norm(r[mail]).toLowerCase(), title: norm(r[title]) });
+        }
+        cols = ['emp_id', 'full_name', 'email', 'title']; preview = 'Area Coach';
+      } else {
+        const h = findHeader(aoa, ['Employee ID', 'Worker', 'Position Title', 'Location']);
+        if (!h) throw new Error('ไม่พบหัวคอลัมน์ "Worker", "Employee ID", "Position Title", "Location"');
+        const hire = h.col('hire date');
+        for (const r of aoa.slice(h.i + 1)) {
+          const id = norm(r[h.col('employee id')]); if (!id) continue;
+          rows.push({ emp_id: id, full_name: norm(r[h.col('worker')]), position: norm(r[h.col('position title')]), location: norm(r[h.col('location')]), hire_date: ymd(r[hire]) || null });
+        }
+        cols = ['emp_id', 'full_name', 'position', 'location']; preview = 'พนักงาน';
+      }
+    }
+    if (!rows.length) throw new Error('ไม่พบข้อมูลในไฟล์ — ตรวจสอบว่าเลือกไฟล์ถูกช่อง');
+    let extra = '';
+    if (kind === 'staff') {
+      const pos = {}; rows.forEach(r => pos[r.position] = (pos[r.position] || 0) + 1);
+      extra = `<div class="small muted">ตำแหน่ง: ${Object.entries(pos).sort((a, b) => b[1] - a[1]).map(([p, n]) => `${esc(p)} ${n}`).join(' · ')}</div>`;
+    }
+    if (kind === 'org') { const noMail = rows.filter(r => !r.ac_email).length; if (noMail) extra = `<div class="small" style="color:var(--wait)">มี ${noMail} ร้านที่ไม่มีอีเมล AC (AC จะมองไม่เห็นร้านนั้น)</div>`; }
+    box.innerHTML = `<div><b>พบ${preview} ${rows.length} รายการ</b></div>${extra}
+      <div class="tbl-wrap" style="margin:8px 0;max-height:220px"><table><thead><tr>${cols.map(c => `<th>${c}</th>`).join('')}</tr></thead>
+      <tbody>${rows.slice(0, 8).map(r => `<tr>${cols.map(c => `<td>${esc(r[c])}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
+      <button class="btn primary" id="go_${kind}">ยืนยันนำเข้า ${rows.length} รายการ</button>`;
+    document.getElementById('go_' + kind).onclick = async e => {
+      e.target.disabled = true; e.target.textContent = 'กำลังบันทึก…';
+      try {
+        const fn = { org: 'admin_import_stores', ac: 'admin_import_ac', staff: 'admin_import_staff' }[kind];
+        const r = await rpc(fn, { p_token: S.token, p_rows: rows });
+        const msg = kind === 'org' ? `บันทึกร้าน ${r.stores} ร้าน · ปิด/ไม่อยู่ในไฟล์ ${r.closed} ร้าน`
+          : kind === 'ac' ? `Area Coach ใหม่ ${r.new_users} คน · อัปเดต ${r.updated_users} คน`
+          : `พนักงาน ${r.staff} คน · ไม่อยู่ในไฟล์แล้ว ${r.left} คน · บัญชี Store Manager ใหม่ ${r.new_managers} · อัปเดต ${r.updated_managers} · ปิด ${r.disabled_managers}`;
+        box.innerHTML = `<div class="notice">✔ ${msg}</div>`;
+        await loadData();
+      } catch (x) { toast(x.message, true); e.target.disabled = false; e.target.textContent = 'ลองอีกครั้ง'; }
+    };
+  } catch (x) { box.innerHTML = `<div class="err">${esc(x.message)}</div>`; }
+}
+
+// ---------------------------------------------------------------- Admin: users
+async function admUsers(el) {
+  el.innerHTML = '<div class="muted">กำลังโหลด…</div>';
+  let users;
+  try { users = await rpc('admin_list_users', { p_token: S.token }); } catch (x) { el.innerHTML = `<div class="err">${esc(x.message)}</div>`; return; }
+  const f = S.ui.users ||= { q: '', role: '' };
+  const draw = () => {
+    const q = f.q.toLowerCase();
+    const list = users.filter(u => (!f.role || u.role === f.role) && (!q || `${u.username} ${u.full_name} ${u.email} ${u.store_code}`.toLowerCase().includes(q)));
+    el.innerHTML = `
+    <div class="card"><h3>เพิ่ม / แก้ไขผู้ใช้</h3>
+      <div class="grid g2">
+        <div><label class="f">ชื่อผู้ใช้ (รหัสพนักงาน)</label><input class="i" id="uU"></div>
+        <div><label class="f">ประเภท</label><select class="i" id="uR"><option value="sm">Store Manager</option><option value="ac">Area Coach</option><option value="admin">แอดมิน</option></select></div>
+        <div><label class="f">ชื่อ-นามสกุล</label><input class="i" id="uN"></div>
+        <div><label class="f">อีเมล (AC ต้องตรงกับ e-mail AC ของร้าน)</label><input class="i" id="uE"></div>
+        <div><label class="f">รหัสร้าน (Store Manager เช่น 52002)</label><input class="i" id="uS"></div>
+        <div><label class="f">สถานะ</label><select class="i" id="uA"><option value="true">ใช้งาน</option><option value="false">ปิดใช้งาน</option></select></div>
+      </div>
+      <div class="row" style="margin-top:12px"><button class="btn primary" id="uSave">บันทึก</button><span class="small muted">ผู้ใช้ใหม่: รหัสผ่านเริ่มต้น AC = รหัสพนักงาน · Store Manager/แอดมิน = Welcome1</span></div>
+    </div>
+    <div class="row" style="margin-bottom:8px">
+      <input class="i search" id="uq" placeholder="ค้นหา" value="${esc(f.q)}">
+      <select class="i" id="ur" style="max-width:180px"><option value="">ทุกประเภท</option><option value="admin">แอดมิน</option><option value="ac">Area Coach</option><option value="sm">Store Manager</option></select>
+    </div>
+    <div class="tbl-wrap"><table><thead><tr><th>ชื่อผู้ใช้</th><th>ชื่อ</th><th>ประเภท</th><th>ร้าน/อีเมล</th><th>สถานะ</th><th></th></tr></thead><tbody>
+    ${list.map(u => `<tr><td>${esc(u.username)}</td><td>${esc(u.full_name || '')}<div class="small muted">${esc(u.position || '')}</div></td><td>${ROLE_TH[u.role]}</td>
+      <td>${u.role === 'sm' ? esc(storeLabel(u.store_code)) : esc(u.email || '')}</td>
+      <td>${u.active ? '<span class="chip pass">ใช้งาน</span>' : '<span class="chip none">ปิด</span>'}</td>
+      <td class="nowrap"><button class="btn sm" data-edit="${esc(u.username)}">แก้ไข</button> <button class="btn sm" data-reset="${esc(u.username)}">รีเซ็ตรหัส</button></td></tr>`).join('')}
+    </tbody></table></div>`;
+    document.getElementById('ur').value = f.role;
+    document.getElementById('ur').onchange = e => { f.role = e.target.value; draw(); };
+    const uq = document.getElementById('uq'); uq.oninput = () => { f.q = uq.value; clearTimeout(uq._t); uq._t = setTimeout(() => { draw(); const n = document.getElementById('uq'); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }, 300); };
+    el.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => {
+      const u = users.find(x => x.username === b.dataset.edit);
+      document.getElementById('uU').value = u.username; document.getElementById('uR').value = u.role; document.getElementById('uN').value = u.full_name || '';
+      document.getElementById('uE').value = u.email || ''; document.getElementById('uS').value = u.store_code || ''; document.getElementById('uA').value = String(u.active);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+    el.querySelectorAll('[data-reset]').forEach(b => b.onclick = async () => {
+      const ru = users.find(x => x.username === b.dataset.reset); const def = ru.role === 'ac' ? ru.username : 'Welcome1';
+      if (!confirm(`รีเซ็ตรหัสผ่านของ ${b.dataset.reset} กลับเป็นค่าเริ่มต้น (${def})?`)) return;
+      try { await rpc('admin_reset_password', { p_token: S.token, p_username: b.dataset.reset }); toast(`รีเซ็ตแล้ว — รหัสผ่าน = ${def}`); admUsers(el); } catch (x) { toast(x.message, true); }
+    });
+    document.getElementById('uSave').onclick = async () => {
+      const u = { username: val('uU').trim(), role: val('uR'), full_name: val('uN').trim(), email: val('uE').trim(), store_code: val('uS').trim(), active: val('uA') === 'true' };
+      if (!u.username) return toast('กรุณาใส่ชื่อผู้ใช้', true);
+      try { await rpc('admin_save_user', { p_token: S.token, p_user: u }); toast('บันทึกแล้ว'); admUsers(el); } catch (x) { toast(x.message, true); }
+    };
+  };
+  draw();
+}
+
+// ---------------------------------------------------------------- start
+document.getElementById('btnLogout').onclick = () => doLogout(false);
+document.getElementById('btnPw').onclick = () => location.hash = '#/pw';
+document.getElementById('btnRefresh').onclick = async () => { try { await loadData(); route(true); toast('อัปเดตข้อมูลแล้ว'); } catch (x) { toast(x.message, true); } };
+
+if (!configured) {
+  $app.innerHTML = `<div class="card login"><h2>ยังไม่ได้ตั้งค่า</h2><p>เปิดไฟล์ <b>config.js</b> แล้วใส่ <b>SUPABASE_URL</b> และ <b>SUPABASE_ANON_KEY</b> ของโปรเจกต์ Supabase (ดูคู่มือ ขั้นตอนที่ 4)</p></div>`;
+} else if (S.token) boot(); else renderLogin();
+})();
