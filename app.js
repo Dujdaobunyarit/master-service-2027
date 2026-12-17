@@ -844,7 +844,7 @@ async function admUsers(el) {
     el.querySelectorAll('[data-reset]').forEach(b => b.onclick = async () => {
       const ru = users.find(x => x.username === b.dataset.reset); const def = ru.role === 'ac' ? ru.username : 'Welcome1';
       if (!confirm(`รีเซ็ตรหัสผ่านของ ${b.dataset.reset} กลับเป็นค่าเริ่มต้น (${def})?`)) return;
-      try { await rpc('admin_reset_password', { p_token: S.token, p_username: b.dataset.reset }); toast(`รีเซ็ตแล้ว — รหัสผ่าน = ${def}`); admUsers(el); } catch (x) { toast(x.message, true); }
+      try { await rpc('admin_reset_password', { p_token: S.token, p_username: b.dataset.reset }); toast(`รีเซ็ตแล้ว — รหัสผ่าน = ${def} (ผู้ใช้ต้องตั้งรหัสใหม่ตอนล็อกอิน)`); admUsers(el); } catch (x) { toast(x.message, true); }
     });
     document.getElementById('uSave').onclick = async () => {
       const u = { username: val('uU').trim(), role: val('uR'), full_name: val('uN').trim(), email: val('uE').trim(), store_code: val('uS').trim(), active: val('uA') === 'true' };
