@@ -25,7 +25,7 @@ function toast(msg, isErr) {
 const S = {
   token: localStorage.getItem('ms_token'),
   user: null, form: null,
-  data: { stores: [], staff: [], evaluations: [], training: [] },
+  data: { stores: [], staff: [], evaluations: [], training: [], candidates: [], date_changes: [] },
   ui: {}, // filters ฯลฯ
   draft: {} // คำตอบที่กำลังกรอก key = emp|station|round
 };
@@ -49,6 +49,9 @@ function buildIndex() {
   idx.store = Object.fromEntries(S.data.stores.map(s => [s.code, s]));
   idx.staff = Object.fromEntries(S.data.staff.map(s => [s.emp_id, s]));
   idx.train = Object.fromEntries(S.data.training.map(t => [t.emp_id, t]));
+  idx.cand = Object.fromEntries((S.data.candidates || []).map(c => [c.emp_id, c]));
+  idx.dc = {}; for (const d of S.data.date_changes || []) (idx.dc[d.emp_id] ||= []).push(d);
+  idx.dcPending = Object.fromEntries((S.data.date_changes || []).filter(d => d.status === 'pending').map(d => [d.emp_id, d]));
   idx.evByEmp = {};
   for (const e of S.data.evaluations) (idx.evByEmp[e.emp_id] ||= []).push(e);
   for (const k in idx.evByEmp) idx.evByEmp[k].sort((a, b) => new Date(a.created_at) - new Date(b.created_at) || a.id - b.id);
@@ -188,7 +191,7 @@ async function loadData() {
   const d = await rpc('get_data', { p_token: S.token });
   if (S.form && d.form_version !== S.form.version) S.form = await rpc('get_form', { p_token: S.token });
   S.user = d.user;
-  S.data = { stores: d.stores || [], staff: d.staff || [], evaluations: d.evaluations || [], training: d.training || [] };
+  S.data = { stores: d.stores || [], staff: d.staff || [], evaluations: d.evaluations || [], training: d.training || [], candidates: d.candidates || [], date_changes: d.date_changes || [] };
   buildIndex();
 }
 async function boot() {
@@ -210,7 +213,7 @@ function subscribeRealtime() {
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'change_feed' }, () => {
       clearTimeout(reloadTimer);
       reloadTimer = setTimeout(async () => {
-        try { await loadData(); if (!/^#\/(eval\/|pw|ac\/sm|admin\/(import|users|cert|form))/.test(location.hash)) route(true); } catch (_) {}
+        try { await loadData(); if (!/^#\/(eval\/|pw|ac\/(sm|cand)|admin\/(import|users|cert|form))/.test(location.hash) && !document.querySelector('#dcForm:focus-within')) route(true); } catch (_) {}
       }, 1200);
     })
     .subscribe(st => document.getElementById('liveDot').classList.toggle('on', st === 'SUBSCRIBED'));
@@ -259,7 +262,7 @@ function applyFilter(list, id) {
   const f = S.ui[id];
   const q = f.q.trim().toLowerCase();
   return list.filter(s => {
-    if (!f.allPos && !SERVICE_POSITIONS.includes(s.position) && !(idx.evByEmp[s.emp_id] || []).length) return false;
+    if (!f.allPos && !SERVICE_POSITIONS.includes(s.position) && !(idx.evByEmp[s.emp_id] || []).length && !idx.cand[s.emp_id]) return false;
     if (f.store && s.store_code !== f.store) return false;
     if (q && !(`${s.full_name} ${s.emp_id}`.toLowerCase().includes(q))) return false;
     if (f.stage !== 'all') {
@@ -278,7 +281,7 @@ function empListHtml(list, showStore) {
       <div>
         <div class="nm">${esc(s.full_name)} ${s.active === false ? '<span class="chip none">ลาออก/ย้าย</span>' : ''}</div>
         <div class="meta">${esc(s.emp_id)} · ${esc(s.position || '-')}${showStore ? ' · ' + esc(storeLabel(s.store_code)) : ''}</div>
-        <div style="margin-top:4px"><span class="chip ${st.chip}">${esc(st.stage)}</span>
+        <div style="margin-top:4px">${S.user.role !== 'sm' && idx.cand[s.emp_id] ? '<span class="chip info">Candidate</span> ' : ''}${idx.cand[s.emp_id]?.planned_date && !empStatus(s.emp_id).r1All ? `<span class="chip none">นัดประเมิน ${fmtDate(idx.cand[s.emp_id].planned_date)}</span> ` : ''}${idx.dcPending[s.emp_id] ? '<span class="chip wait">ขอเลื่อนวัน รอ AC อนุมัติ</span> ' : ''}<span class="chip ${st.chip}">${esc(st.stage)}</span>
           ${idx.train[s.emp_id] ? `<span class="chip ${TRAIN_CHIP[idx.train[s.emp_id].status]}">${TRAIN_TH[idx.train[s.emp_id].status]}</span>` : ''}</div>
       </div>
       ${dotsHtml(st)}
@@ -296,23 +299,25 @@ function kpiHtml(list) {
   </div>`;
 }
 function flowHtml(on) {
-  const s = ['1. SM ประเมินรอบ 1 ครบ 7 Station', '2. AC ประเมินรอบ 2 (Peak Hour)', '3. Certified', '4. แอดมินเรียกอบรม TTT'];
-  return `<div class="steps">${s.map((x, i) => `<span class="${i === on ? 'on' : ''}">${x}</span>`).join('')}</div>`;
+  const s = ['1. AC เลือก Candidate', '2. SM ประเมินรอบ 1 ครบ 7 Station', '3. AC ประเมินรอบ 2 (Peak Hour)', '4. Certified', '5. แอดมินเรียกอบรม TTT'];
+  const ons = [].concat(on);
+  return `<div class="steps">${s.map((x, i) => `<span class="${ons.includes(i) ? 'on' : ''}">${x}</span>`).join('')}</div>`;
 }
 
 // ---------------------------------------------------------------- Store Manager
 function renderSM() {
   const code = S.user.store_code;
-  const staff = S.data.staff.filter(s => s.store_code === code && (s.active || (idx.evByEmp[s.emp_id] || []).length));
+  const staff = S.data.staff.filter(s => s.store_code === code && idx.cand[s.emp_id] && (s.active || (idx.evByEmp[s.emp_id] || []).length));
   const list = applyFilter(staff, (filterBar('sm'), 'sm'));
+  const ac = idx.store[code]?.ac_name;
   $app.innerHTML = `
     <h1>${esc(storeLabel(code))}</h1>
-    <div class="muted small">Store Manager ประเมินรอบ 1 · เลือกพนักงาน → เลือก Station → ประเมิน</div>
-    ${flowHtml(0)}
+    <div class="muted small">Store Manager ประเมินรอบ 1 · เลือกพนักงาน → เลือก Station → ประเมิน · แสดงเฉพาะ Candidate ที่ Area Coach เลือกไว้</div>
+    ${flowHtml(1)}
     <div style="height:12px"></div>
     ${kpiHtml(staff.filter(s => SERVICE_POSITIONS.includes(s.position) || (idx.evByEmp[s.emp_id] || []).length))}
-    ${filterBar('sm')}
-    ${empListHtml(list)}`;
+    ${staff.length ? filterBar('sm') + empListHtml(list)
+      : `<div class="card center muted">ยังไม่มีรายชื่อ Candidate ของร้านนี้<br>รอ Area Coach${ac ? ' (' + esc(ac) + ')' : ''} เลือก Candidate ก่อน จึงเริ่มประเมินได้</div>`}`;
   bindFilters(renderSM);
 }
 
@@ -324,9 +329,12 @@ function renderAC(tab) {
   const stores = [...S.data.stores].filter(s => s.active).sort((a, b) => a.store_name.localeCompare(b.store_name));
   let body;
   const fb = acFallbackStores();
-  if (tab === 'r1') {
+  const pend = (S.data.date_changes || []).filter(d => d.status === 'pending');
+  if (tab === 'cand') {
+    body = acCandidatesHtml(staff, stores);
+  } else if (tab === 'r1') {
     const codesFb = new Set(fb.map(s => s.code));
-    const q = staff.filter(s => codesFb.has(s.store_code) && SERVICE_POSITIONS.includes(s.position) && !empStatus(s.emp_id).r1All);
+    const q = staff.filter(s => codesFb.has(s.store_code) && idx.cand[s.emp_id] && !empStatus(s.emp_id).r1All);
     body = `<p class="muted small">ร้านเหล่านี้ไม่มี Store Manager และ Assistant Store Manager ในไฟล์พนักงาน → ระบบให้ Area Coach เป็นผู้ประเมินรอบ 1 อัตโนมัติ</p>${empListHtml(q, true)}`;
   } else if (tab === 'queue') {
     const q = staff.filter(s => { const st = empStatus(s.emp_id); return st.r1All && !st.r2All; });
@@ -348,18 +356,99 @@ function renderAC(tab) {
   $app.innerHTML = `
     <h1>Area Coach · ${esc(S.user.full_name || '')}</h1>
     <div class="muted small">ดูแล ${stores.length} ร้าน</div>
-    ${flowHtml(1)}
+    ${flowHtml([0, 2])}
+    ${pend.length && tab !== 'cand' ? `<div class="notice" style="margin-top:10px">📅 มีคำขอเลื่อนวันประเมินจาก Store Manager <b>${pend.length} รายการ</b> รอคุณอนุมัติ — <a href="#/ac/cand">ไปที่แท็บเลือก Candidate</a></div>` : ''}
     ${fb.length ? `<div class="notice" style="margin-top:10px">⚠️ ร้านที่ไม่มี Store Manager / ASM: <b>${fb.map(s => esc(s.store_name)).join(', ')}</b> — คุณเป็นผู้ประเมิน<b>รอบ 1</b>ของร้านนี้ด้วย (แท็บ "รอบ 1 แทน SM")</div>` : ''}
     <div style="height:12px"></div>
     ${kpiHtml(staff.filter(s => SERVICE_POSITIONS.includes(s.position) || (idx.evByEmp[s.emp_id] || []).length))}
     <div class="tabs">
-      ${[...(fb.length ? [['r1', `รอบ 1 แทน SM (${fb.length} ร้าน)`]] : []), ['queue', 'คิวรอประเมินรอบ 2'], ['stores', 'สรุปรายร้าน'], ['all', 'พนักงานทั้งหมด'], ['sm', 'บัญชี SM / รีเซ็ตรหัส']].map(([k, l]) => `<a class="tab ${tab === k ? 'on' : ''}" href="#/ac/${k}">${l}</a>`).join('')}
+      ${[['cand', `เลือก Candidate (${staff.filter(s => idx.cand[s.emp_id]).length})${pend.length ? ` · ขอเลื่อนวัน ${pend.length}` : ''}`], ...(fb.length ? [['r1', `รอบ 1 แทน SM (${fb.length} ร้าน)`]] : []), ['queue', 'คิวรอประเมินรอบ 2'], ['stores', 'สรุปรายร้าน'], ['all', 'พนักงานทั้งหมด'], ['sm', 'บัญชี SM / รีเซ็ตรหัส']].map(([k, l]) => `<a class="tab ${tab === k ? 'on' : ''}" href="#/ac/${k}">${l}</a>`).join('')}
     </div>
     ${body}`;
   if (!stores.length) $app.insertAdjacentHTML('beforeend', `<div class="notice">ยังไม่พบร้านในความดูแล — ตรวจสอบว่าอีเมลของคุณ (${esc(S.user.email || 'ไม่มี')}) ตรงกับคอลัมน์ "e-mail AC" ในไฟล์ Organization Operations</div>`);
   $app.querySelectorAll('tr[data-store]').forEach(tr => tr.onclick = () => { (S.ui.ac ||= { q: '', stage: 'all', allPos: false, store: '' }).store = tr.dataset.store; location.hash = '#/ac/all'; });
   if (tab === 'all') bindFilters(() => renderAC('all'));
   if (tab === 'sm') acManagers();
+  if (tab === 'cand') acCandidatesBind(staff);
+}
+
+// Area Coach: เลือก Candidate ก่อนเริ่มประเมิน
+function acCandidatesHtml(staff, stores) {
+  const f = S.ui.cand ||= { store: '', q: '', allPos: false, sel: null };
+  if (!f.sel) f.sel = new Set(staff.filter(s => idx.cand[s.emp_id]).map(s => s.emp_id));
+  const q = f.q.trim().toLowerCase();
+  const pool = staff.filter(s => s.active !== false || idx.cand[s.emp_id]);
+  const list = pool.filter(s => (!f.store || s.store_code === f.store)
+    && (f.allPos || SERVICE_POSITIONS.includes(s.position) || idx.cand[s.emp_id])
+    && (!q || `${s.full_name} ${s.emp_id}`.toLowerCase().includes(q)))
+    .sort((a, b) => storeLabel(a.store_code).localeCompare(storeLabel(b.store_code)) || a.full_name.localeCompare(b.full_name, 'th'));
+  const per = {}; for (const s of pool) if (f.sel.has(s.emp_id)) per[s.store_code] = (per[s.store_code] || 0) + 1;
+  const add = [...f.sel].filter(id => !idx.cand[id]), rem = pool.filter(s => idx.cand[s.emp_id] && !f.sel.has(s.emp_id)).map(s => s.emp_id);
+  const pend = (S.data.date_changes || []).filter(d => d.status === 'pending');
+  const pendHtml = pend.length ? `<div class="card" style="border-color:var(--yellow-b);background:var(--yellow)"><h3 style="margin-top:0">📅 คำขอเลื่อนวันประเมิน รออนุมัติ (${pend.length})</h3>
+    <div class="tbl-wrap"><table><thead><tr><th>พนักงาน</th><th>ร้าน</th><th>วันเดิม → วันใหม่</th><th>เหตุผล</th><th>ขอโดย</th><th></th></tr></thead><tbody>
+    ${pend.map(d => { const e = empById(d.emp_id) || { full_name: d.emp_id }; return `<tr><td>${esc(e.full_name)}<div class="small muted">${esc(d.emp_id)}</div></td><td>${esc(storeLabel(d.store_code))}</td>
+      <td class="nowrap">${fmtDate(d.old_date)} → <b>${fmtDate(d.new_date)}</b></td><td>${esc(d.reason || '')}</td><td>${esc(d.requested_by || '')}<div class="small muted">${fmtDT(d.requested_at)}</div></td>
+      <td class="nowrap"><button class="btn primary sm" data-dcok="${d.id}">อนุมัติ</button> <button class="btn sm" data-dcno="${d.id}">ไม่อนุมัติ</button></td></tr>`; }).join('')}
+    </tbody></table></div></div>` : '';
+  return `${pendHtml}<p class="muted small">ติ๊กเลือกพนักงานที่จะเข้าประเมิน Certify Service ใส่<b>วันที่จะประเมิน</b> แล้วกด <b>ส่งรายชื่อ Candidate</b> — Store Manager จะเห็นและประเมินได้เฉพาะคนที่เลือก แอดมินเห็นรายชื่อทันที · คนที่เริ่มประเมินแล้วเอาออกไม่ได้</p>
+    <div class="row" style="margin-bottom:8px">
+      <input class="i search" id="cq" placeholder="ค้นหาชื่อ / รหัสพนักงาน" value="${esc(f.q)}">
+      <select class="i" id="cs" style="max-width:320px"><option value="">ทุกร้าน</option>${stores.map(s => `<option value="${esc(s.code)}" ${f.store === s.code ? 'selected' : ''}>${esc(s.store_name)} (${per[s.code] || 0})</option>`).join('')}</select>
+      <label class="small row" style="gap:4px"><input type="checkbox" id="cp" ${f.allPos ? 'checked' : ''}> แสดงทุกตำแหน่ง</label>
+    </div>
+    <div class="tbl-wrap"><table><thead><tr><th class="c"><input type="checkbox" id="cAll" title="เลือกทั้งหมดที่แสดง"></th><th>พนักงาน</th><th>ตำแหน่ง</th><th>ร้าน</th><th class="c">อายุงาน (เดือน)</th><th>วันที่จะประเมิน</th><th>สถานะ</th></tr></thead><tbody>
+    ${list.map(s => { const locked = (idx.evByEmp[s.emp_id] || []).length > 0, c = idx.cand[s.emp_id];
+      return `<tr><td class="c"><input type="checkbox" data-cand="${esc(s.emp_id)}" ${f.sel.has(s.emp_id) ? 'checked' : ''} ${locked ? 'disabled title="เริ่มประเมินแล้ว"' : ''}></td>
+        <td>${esc(s.full_name)}<div class="small muted">${esc(s.emp_id)}</div></td><td>${esc(s.position || '-')}</td><td>${esc(storeLabel(s.store_code))}</td>
+        <td class="c">${monthsOfService(s.hire_date)}</td>
+        <td class="nowrap">${c && !empStatus(s.emp_id).r1All ? `<input type="date" class="i" style="max-width:160px;padding:4px 6px" data-cdate="${esc(s.emp_id)}" value="${esc(c.planned_date || '')}" min="${ymd(new Date())}" title="เปลี่ยนวันประเมิน">` : c ? fmtDate(c.planned_date) : ''}</td>
+        <td>${c ? `<span class="chip info">Candidate</span><div class="small muted">${fmtDate(c.nominated_at)} · ${esc(c.nominated_by || '')}</div>` : '<span class="chip none">-</span>'}${locked ? ' <span class="chip wait">เริ่มประเมินแล้ว</span>' : ''}</td></tr>`; }).join('') || '<tr><td colspan="7" class="center muted">ไม่พบพนักงาน</td></tr>'}
+    </tbody></table></div>
+    <div class="sticky-foot"><label class="small">วันที่จะประเมิน (คนที่เพิ่มใหม่)<br><input type="date" class="i" id="cDate" style="max-width:170px" value="${esc(f.date || '')}" min="${ymd(new Date())}"></label><div class="score">เพิ่ม <b>${add.length}</b> คน · เอาออก <b>${rem.length}</b> คน · Candidate ทั้งหมด <b>${f.sel.size}</b> คน</div>
+      <button class="btn" id="cReset" ${add.length || rem.length ? '' : 'disabled'}>ยกเลิก</button>
+      <button class="btn primary" id="cSave" ${add.length || rem.length ? '' : 'disabled'}>ส่งรายชื่อ Candidate</button></div>`;
+}
+function acCandidatesBind(staff) {
+  const f = S.ui.cand, redraw = () => renderAC('cand');
+  const keepFocus = () => { const n = document.getElementById('cq'); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } };
+  const cq = document.getElementById('cq'); cq.oninput = () => { f.q = cq.value; clearTimeout(cq._t); cq._t = setTimeout(() => { redraw(); keepFocus(); }, 300); };
+  document.getElementById('cs').onchange = e => { f.store = e.target.value; redraw(); };
+  document.getElementById('cp').onchange = e => { f.allPos = e.target.checked; redraw(); };
+  $app.querySelectorAll('[data-cand]').forEach(c => c.onchange = () => { c.checked ? f.sel.add(c.dataset.cand) : f.sel.delete(c.dataset.cand); const y = window.scrollY; redraw(); window.scrollTo(0, y); });
+  document.getElementById('cAll').onchange = e => { $app.querySelectorAll('[data-cand]:not([disabled])').forEach(c => e.target.checked ? f.sel.add(c.dataset.cand) : f.sel.delete(c.dataset.cand)); const y = window.scrollY; redraw(); window.scrollTo(0, y); };
+  document.getElementById('cReset').onclick = () => { f.sel = null; redraw(); };
+  document.getElementById('cDate').onchange = e => { f.date = e.target.value; };
+  $app.querySelectorAll('[data-cdate]').forEach(inp => inp.onchange = async () => {
+    const id = inp.dataset.cdate, c = idx.cand[id], e = empById(id);
+    if (!inp.value) { inp.value = c.planned_date || ''; return; }
+    const why = prompt(`เปลี่ยนวันประเมินของ ${e.full_name}\n${fmtDate(c.planned_date)} → ${fmtDate(inp.value)}\n\nเหตุผล (แอดมินจะได้รับแจ้ง):`, '');
+    if (why === null) { inp.value = c.planned_date || ''; return; }
+    try { await rpc('ac_set_candidate_date', { p_token: S.token, p_emp_ids: [id], p_date: inp.value, p_reason: why }); await loadData(); toast('เปลี่ยนวันประเมินแล้ว — แอดมินได้รับแจ้ง'); redraw(); }
+    catch (x) { toast(x.message, true); inp.value = c.planned_date || ''; }
+  });
+  const decide = async (id, ok) => {
+    const d = S.data.date_changes.find(x => x.id === +id), e = empById(d.emp_id) || { full_name: d.emp_id };
+    const note = ok ? (confirm(`อนุมัติเลื่อนวันประเมินของ ${e.full_name}\n${fmtDate(d.old_date)} → ${fmtDate(d.new_date)}?\n\nแอดมินจะได้รับแจ้ง`) ? '' : null)
+                    : prompt(`ไม่อนุมัติคำขอเลื่อนวันของ ${e.full_name} — เหตุผล (แจ้ง Store Manager):`, '');
+    if (note === null) return;
+    try { await rpc('ac_decide_date_change', { p_token: S.token, p_id: +id, p_approve: ok, p_note: note }); await loadData(); toast(ok ? 'อนุมัติแล้ว — วันประเมินเปลี่ยน แอดมินได้รับแจ้ง' : 'ไม่อนุมัติ — คงวันเดิม'); redraw(); }
+    catch (x) { toast(x.message, true); }
+  };
+  $app.querySelectorAll('[data-dcok]').forEach(b => b.onclick = () => decide(b.dataset.dcok, true));
+  $app.querySelectorAll('[data-dcno]').forEach(b => b.onclick = () => decide(b.dataset.dcno, false));
+  document.getElementById('cSave').onclick = async ev => {
+    const pool = staff.filter(s => s.active !== false || idx.cand[s.emp_id]);
+    const add = [...f.sel].filter(id => !idx.cand[id]), rem = pool.filter(s => idx.cand[s.emp_id] && !f.sel.has(s.emp_id)).map(s => s.emp_id);
+    if (add.length && !f.date) { toast('กรุณาใส่วันที่จะประเมินก่อนส่งรายชื่อ', true); document.getElementById('cDate').focus(); return; }
+    if (!confirm(`ส่งรายชื่อ Candidate ให้แอดมิน?\n\nเพิ่ม ${add.length} คน${add.length ? ` (นัดประเมิน ${fmtDate(f.date)})` : ''} · เอาออก ${rem.length} คน\nStore Manager จะเห็นรายชื่อและเริ่มประเมินได้ทันที`)) return;
+    ev.target.disabled = true;
+    try {
+      const r = await rpc('ac_set_candidates', { p_token: S.token, p_add: add, p_remove: rem, p_date: add.length ? f.date : null });
+      await loadData(); f.sel = null;
+      toast(`ส่งรายชื่อแล้ว — เพิ่ม ${r.added} คน · เอาออก ${r.removed} คน`); redraw();
+    } catch (x) { toast(x.message, true); ev.target.disabled = false; }
+  };
 }
 
 // Area Coach: บัญชี SM/ASM ในเขต + รีเซ็ตรหัส
@@ -389,11 +478,44 @@ async function acManagers() {
   if (inp) inp.oninput = () => { S.ui.smq = inp.value; draw(); };
 }
 
+// ---------------------------------------------------------------- วันนัดประเมิน: SM ขอเลื่อน → AC อนุมัติ → แอดมินได้รับแจ้ง
+const DC_TH = { pending: ['รอ AC อนุมัติ', 'wait'], approved: ['อนุมัติแล้ว', 'pass'], rejected: ['ไม่อนุมัติ', 'fail'], cancelled: ['ยกเลิก', 'none'] };
+function dateChangeHtml(id, st) {
+  const c = idx.cand[id]; if (!c) return '';
+  const hist = [...(idx.dc[id] || [])].reverse();
+  const canReq = S.user.role === 'sm' && !st.r1All && !idx.dcPending[id];
+  return `<div class="card noprint">
+    <div class="row space"><b>📅 วันที่นัดประเมิน: ${fmtDate(c.planned_date)}</b>${canReq ? '<button class="btn sm" id="dcOpen">ขอเลื่อนวันประเมิน</button>' : ''}</div>
+    ${idx.dcPending[id] ? `<div class="small" style="margin-top:6px">ขอเลื่อนเป็น <b>${fmtDate(idx.dcPending[id].new_date)}</b> — รอ Area Coach อนุมัติ</div>` : ''}
+    <div id="dcForm" style="display:none;margin-top:10px">
+      <div class="row"><label class="small">วันใหม่<br><input type="date" class="i" id="dcDate" min="${ymd(new Date())}" style="max-width:170px"></label>
+        <label class="small" style="flex:1">เหตุผลที่ขอเลื่อน<br><input class="i" id="dcWhy" placeholder="เช่น ร้านขาดคน / พนักงานลา"></label>
+        <button class="btn primary" id="dcSend" style="align-self:flex-end">ส่งให้ Area Coach อนุมัติ</button></div>
+    </div>
+    ${hist.length ? `<details style="margin-top:8px"><summary class="small">ประวัติการเปลี่ยนวัน (${hist.length})</summary><div class="tbl-wrap"><table><thead><tr><th>เมื่อ</th><th>วันเดิม → วันใหม่</th><th>เหตุผล</th><th>ขอโดย</th><th>ผล</th></tr></thead><tbody>
+      ${hist.map(d => `<tr><td class="nowrap">${fmtDT(d.requested_at)}</td><td class="nowrap">${fmtDate(d.old_date)} → ${fmtDate(d.new_date)}</td><td>${esc(d.reason || '')}</td><td>${esc(d.requested_by || '')}</td>
+        <td><span class="chip ${DC_TH[d.status][1]}">${DC_TH[d.status][0]}</span>${d.decided_by && d.status !== 'pending' ? `<div class="small muted">${esc(d.decided_by)} ${fmtDT(d.decided_at)}${d.decision_note ? ' · ' + esc(d.decision_note) : ''}</div>` : ''}</td></tr>`).join('')}
+    </tbody></table></div></details>` : ''}
+  </div>`;
+}
+function bindDateChange(id) {
+  const open = document.getElementById('dcOpen'); if (!open) return;
+  open.onclick = () => { document.getElementById('dcForm').style.display = ''; open.style.display = 'none'; document.getElementById('dcDate').focus(); };
+  document.getElementById('dcSend').onclick = async ev => {
+    const d = document.getElementById('dcDate').value, why = document.getElementById('dcWhy').value.trim();
+    if (!d || !why) return toast('กรุณาเลือกวันใหม่และใส่เหตุผล', true);
+    ev.target.disabled = true;
+    try { await rpc('sm_request_date_change', { p_token: S.token, p_emp_id: id, p_new_date: d, p_reason: why }); await loadData(); toast('ส่งคำขอเลื่อนวันแล้ว — รอ Area Coach อนุมัติ'); route(true); }
+    catch (x) { toast(x.message, true); ev.target.disabled = false; }
+  };
+}
+
 // ---------------------------------------------------------------- Employee page
 function canEval(emp, round) {
   const r = S.user.role;
   if (r === 'admin') return false;
   if (!emp.active && emp.active !== undefined) return false;
+  if (!idx.cand[emp.emp_id]) return false;
   if (r === 'sm') return round === 1 && emp.store_code === S.user.store_code;
   if (r === 'ac') return round === 1 ? r1By(emp.store_code) === 'ac' : empStatus(emp.emp_id).r1All;
   return false;
@@ -447,15 +569,17 @@ function renderEmployee(id) {
       <div><span>Area Coach</span>${esc(store.ac_name || '-')}</div>
       <div><span>ผู้ประเมินรอบ 1</span>${esc(r1Label(emp.store_code))}</div>
       <div><span>อายุงาน (เดือน)</span>${monthsOfService(emp.hire_date)}</div>
+      <div><span>วันที่นัดประเมิน</span>${idx.cand[id] ? fmtDate(idx.cand[id].planned_date) + (idx.dcPending[id] ? ` <span class="chip wait">ขอเลื่อนเป็น ${fmtDate(idx.dcPending[id].new_date)} รอ AC อนุมัติ</span>` : '') : '-'}</div>
       <div><span>อบรม TTT</span>${tr ? `<span class="chip ${TRAIN_CHIP[tr.status]}">${TRAIN_TH[tr.status]}</span>${tr.session_date ? ' ' + fmtDate(tr.session_date) : ''}` : '-'}</div>
     </div>
-    <div style="margin-top:12px">${certText}</div>
+    <div style="margin-top:12px">${idx.cand[id] ? certText : `<span class="chip none">ยังไม่อยู่ในรายชื่อ Candidate</span><div class="small muted" style="margin-top:4px">Area Coach ต้องเลือกเป็น Candidate ก่อน (แท็บ "เลือก Candidate") จึงเริ่มประเมินได้</div>`}</div>
    </div>
    ${(() => { const tot = stations().length * 2, done = st.pass1 + st.pass2, p = tot ? Math.round(done / tot * 100) : 0;
      return `<div class="ring-box"><div class="ring ${p === 100 ? 'done' : ''}" style="--p:${p}"><div class="v"><b>${p}%</b><span>ความคืบหน้า</span></div></div>
        <div class="small muted">ผ่านแล้ว ${done} จาก ${tot} Station<br>รอบ 1: ${st.pass1}/${stations().length} · รอบ 2: ${st.pass2}/${stations().length}</div></div>`; })()}
   </div>
 
+  ${dateChangeHtml(id, st)}
   <h2>Station</h2>
   <div class="grid g2 noprint" style="margin-bottom:16px">${stCards}</div>
 
@@ -468,6 +592,7 @@ function renderEmployee(id) {
 
   <h2>ประวัติการประเมินทั้งหมด (${st.evs.length})</h2>
   ${st.evs.length ? `<div class="tbl-wrap"><table><thead><tr><th>วันที่</th><th>Station</th><th class="c">รอบ</th><th class="c">ครั้งที่</th><th class="c">คะแนน</th><th class="c">ผล</th><th>ผู้ประเมิน</th></tr></thead><tbody>${hist}</tbody></table></div>` : '<div class="card muted center">ยังไม่มีการประเมิน</div>'}`;
+  bindDateChange(id);
 }
 
 // ---------------------------------------------------------------- Evaluation form
@@ -625,13 +750,13 @@ function renderEvalDetail(evId) {
 // ---------------------------------------------------------------- Admin
 function renderAdmin(tab) {
   tab = tab || 'overview';
-  const tabs = [['overview', 'ภาพรวม'], ['cert', 'Certified & อบรม TTT'], ['staff', 'พนักงาน'], ['history', 'ประวัติการประเมิน'], ['form', 'แบบฟอร์ม'], ['import', 'นำเข้าข้อมูล'], ['users', 'ผู้ใช้']];
-  $app.innerHTML = `<h1>แอดมิน</h1>${flowHtml(3)}
+  const tabs = [['overview', 'ภาพรวม'], ['cand', `Candidate (${(S.data.candidates || []).length})${dcUnack().length ? ` · 🔔 ${dcUnack().length}` : ''}`], ['cert', 'Certified & อบรม TTT'], ['staff', 'พนักงาน'], ['history', 'ประวัติการประเมิน'], ['form', 'แบบฟอร์ม'], ['import', 'นำเข้าข้อมูล'], ['users', 'ผู้ใช้']];
+  $app.innerHTML = `<h1>แอดมิน</h1>${flowHtml(4)}
     <div class="tabs" style="margin-top:12px">${tabs.map(([k, l]) => `<a class="tab ${tab === k ? 'on' : ''}" href="#/admin/${k}">${l}</a>`).join('')}</div>
     <div id="adm"></div>`;
   const el = document.getElementById('adm');
   if (tab === 'form') S.ui.formVers = null;
-  ({ form: admForm, overview: admOverview, cert: admCert, staff: admStaff, history: admHistory, import: admImport, users: admUsers }[tab] || admOverview)(el);
+  ({ cand: admCand, form: admForm, overview: admOverview, cert: admCert, staff: admStaff, history: admHistory, import: admImport, users: admUsers }[tab] || admOverview)(el);
 }
 const serviceStaff = () => S.data.staff.filter(s => (s.active && SERVICE_POSITIONS.includes(s.position)) || (idx.evByEmp[s.emp_id] || []).length);
 
@@ -667,11 +792,13 @@ function admOverview(el) {
   <div class="kpis">
     <div class="kpi"><div class="n">${S.data.stores.filter(s => s.active).length}</div><div class="l">ร้าน</div></div>
     <div class="kpi"><div class="n">${staff.length}</div><div class="l">พนักงานบริการ</div></div>
+    <div class="kpi"><div class="n">${(S.data.candidates || []).length}</div><div class="l">Candidate</div></div>
     <div class="kpi"><div class="n">${k.r1}</div><div class="l">กำลังประเมินรอบ 1</div></div>
     <div class="kpi amber"><div class="n">${k.r2}</div><div class="l">รอ/อยู่ในรอบ 2</div></div>
     <div class="kpi green"><div class="n">${k.cert}</div><div class="l">Certified</div></div>
     <div class="kpi red"><div class="n">${trained}</div><div class="l">อบรม TTT แล้ว</div></div>
   </div>
+  ${dcUnack().length ? `<div class="notice" style="margin-bottom:12px">🔔 มีการเปลี่ยนวันประเมิน Candidate <b>${dcUnack().length} รายการ</b> (Area Coach อนุมัติแล้ว) — <a href="#/admin/cand">ดูและกดรับทราบ</a></div>` : ''}
   ${admEvaluatorNotice()}
   <h3>แยกตาม Area Coach</h3>
   <div class="tbl-wrap"><table><thead><tr><th>Area Coach</th><th class="c">ร้าน</th><th class="c">พนักงานบริการ</th><th class="c">เริ่มประเมิน</th><th class="c">รอรอบ 2</th><th class="c">Certified</th></tr></thead>
@@ -720,6 +847,43 @@ function admCert(el) {
     return { 'รหัสพนักงาน': s.emp_id, 'ชื่อ-นามสกุล': s.full_name, 'ตำแหน่ง': s.position, 'สาขา': storeLabel(s.store_code), 'Area Coach': idx.store[s.store_code]?.ac_name || '',
       'Certified เมื่อ': ymd(certDate(s.emp_id)), 'สถานะอบรม': TRAIN_TH[t.status], 'วันที่อบรม': t.session_date || '', 'หมายเหตุ': t.note || '' };
   }));
+}
+
+function dcUnack() { return (S.data.date_changes || []).filter(d => d.status === 'approved' && !d.admin_ack_at); }
+function admCand(el) {
+  const f = S.ui.acand ||= { ac: '', q: '' };
+  const acs = [...new Set(S.data.stores.map(s => s.ac_name).filter(Boolean))].sort();
+  const draw = () => {
+    const q = f.q.trim().toLowerCase();
+    const list = (S.data.candidates || []).map(c => ({ c, s: empById(c.emp_id) || { emp_id: c.emp_id, full_name: c.emp_id, store_code: c.store_code } }))
+      .filter(({ s }) => (!f.ac || idx.store[s.store_code]?.ac_name === f.ac) && (!q || `${s.full_name} ${s.emp_id} ${storeLabel(s.store_code)}`.toLowerCase().includes(q)))
+      .sort((a, b) => new Date(b.c.nominated_at) - new Date(a.c.nominated_at));
+    const un = dcUnack(), pend = (S.data.date_changes || []).filter(d => d.status === 'pending');
+    el.innerHTML = `${un.length ? `<div class="card" style="border-color:var(--yellow-b);background:var(--yellow)"><div class="row space"><h3 style="margin:0">🔔 แจ้งเปลี่ยนวันประเมิน (${un.length})</h3><button class="btn primary sm" id="dcAck">รับทราบทั้งหมด</button></div>
+      <div class="tbl-wrap" style="margin-top:8px"><table><thead><tr><th>พนักงาน</th><th>ร้าน</th><th>วันเดิม → วันใหม่</th><th>เหตุผล</th><th>ขอโดย</th><th>อนุมัติโดย</th></tr></thead><tbody>
+      ${un.map(d => { const e = empById(d.emp_id) || { full_name: d.emp_id }; return `<tr><td>${esc(e.full_name)}<div class="small muted">${esc(d.emp_id)}</div></td><td>${esc(storeLabel(d.store_code))}</td>
+        <td class="nowrap">${fmtDate(d.old_date)} → <b>${fmtDate(d.new_date)}</b></td><td>${esc(d.reason || '')}</td><td>${esc(d.requested_by || '')}</td><td>${esc(d.decided_by || '')}<div class="small muted">${fmtDT(d.decided_at)}</div></td></tr>`; }).join('')}
+      </tbody></table></div></div>` : ''}
+    ${pend.length ? `<p class="small">⏳ คำขอเลื่อนวันที่รอ Area Coach อนุมัติ: <b>${pend.length}</b> รายการ</p>` : ''}
+    <p class="muted small">รายชื่อที่ Area Coach ส่งเข้าประเมิน Certify Service (เรียงจากส่งล่าสุด)</p>
+    <div class="row" style="margin-bottom:8px">
+      <input class="i search" id="aq" placeholder="ค้นหาชื่อ / รหัส / ร้าน" value="${esc(f.q)}">
+      <select class="i" id="aa" style="max-width:260px"><option value="">ทุก Area Coach</option>${acs.map(a => `<option ${f.ac === a ? 'selected' : ''}>${esc(a)}</option>`).join('')}</select>
+      <button class="btn" id="ax">ส่งออก Excel (${list.length})</button>
+    </div>
+    <div class="tbl-wrap"><table><thead><tr><th>ส่งเมื่อ</th><th>พนักงาน</th><th>ตำแหน่ง</th><th>ร้าน</th><th>Area Coach</th><th>ส่งโดย</th><th>วันที่จะประเมิน</th><th>สถานะประเมิน</th></tr></thead><tbody>
+    ${list.slice(0, 500).map(({ c, s }) => `<tr class="click" onclick="location.hash='#/emp/${encodeURIComponent(s.emp_id)}'"><td class="nowrap">${fmtDT(c.nominated_at)}</td>
+      <td>${esc(s.full_name)}<div class="small muted">${esc(s.emp_id)}</div></td><td>${esc(s.position || '-')}</td><td>${esc(storeLabel(s.store_code))}</td>
+      <td>${esc(idx.store[s.store_code]?.ac_name || '-')}</td><td>${esc(c.nominated_by || '')}</td><td class="nowrap">${fmtDate(c.planned_date)}${idx.dcPending[s.emp_id] ? `<div class="small"><span class="chip wait">ขอเลื่อน → ${fmtDate(idx.dcPending[s.emp_id].new_date)}</span></div>` : ''}</td><td><span class="chip ${empStatus(s.emp_id).chip}">${esc(empStatus(s.emp_id).stage)}</span></td></tr>`).join('') || '<tr><td colspan="8" class="center muted">ยังไม่มี Area Coach ส่งรายชื่อ Candidate</td></tr>'}
+    </tbody></table></div>`;
+    const aq = document.getElementById('aq'); aq.oninput = () => { f.q = aq.value; clearTimeout(aq._t); aq._t = setTimeout(() => { draw(); const n = document.getElementById('aq'); n.focus(); n.setSelectionRange(n.value.length, n.value.length); }, 300); };
+    document.getElementById('aa').onchange = e => { f.ac = e.target.value; draw(); };
+    document.getElementById('ax').onclick = () => exportXlsx('Candidates', list.map(({ c, s }) => ({ 'ส่งเมื่อ': fmtDT(c.nominated_at), 'รหัสพนักงาน': s.emp_id, 'ชื่อ-นามสกุล': s.full_name,
+      'ตำแหน่ง': s.position || '', 'สาขา': storeLabel(s.store_code), 'Area Coach': idx.store[s.store_code]?.ac_name || '', 'ส่งโดย': c.nominated_by || '', 'วันที่จะประเมิน': c.planned_date || '', 'สถานะประเมิน': empStatus(s.emp_id).stage })));
+    const ack = document.getElementById('dcAck');
+    if (ack) ack.onclick = async () => { ack.disabled = true; try { await rpc('admin_ack_date_changes', { p_token: S.token, p_ids: un.map(d => d.id) }); await loadData(); toast('รับทราบแล้ว'); renderAdmin('cand'); } catch (x) { toast(x.message, true); ack.disabled = false; } };
+  };
+  draw();
 }
 
 function admStaff(el) {
